@@ -17,7 +17,8 @@
   const DEFAULT_PRIORITY_RULES = Object.freeze({
     contacts: Object.freeze({}),
     coreRepos: Object.freeze([]),
-    adjacentRepos: Object.freeze([])
+    adjacentRepos: Object.freeze([]),
+    highestPriorityApps: Object.freeze([])
   });
   const FILTER_STORAGE_KEY = "filter:v1:subscriptions";
   const DEFAULT_FILTER = Object.freeze({ name: "Subscriptions", enabled: true });
@@ -32,7 +33,7 @@
 
   function validatePriorityRules(value) {
     if (!value || typeof value !== "object" || Array.isArray(value)) {
-      throw new Error("Priority rules must be a JSON object with contacts, coreRepos, or adjacentRepos.");
+      throw new Error("Priority rules must be a JSON object with contacts, coreRepos, adjacentRepos, or highestPriorityApps.");
     }
     const contacts = {};
     if (value.contacts !== undefined) {
@@ -63,10 +64,27 @@
       }
       return [...repos];
     }
-    return {
+    const rules = {
       contacts,
       coreRepos: normalizeRepoList(value.coreRepos, "coreRepos"),
       adjacentRepos: normalizeRepoList(value.adjacentRepos, "adjacentRepos")
+    };
+    if (value.highestPriorityApps !== undefined) {
+      if (!Array.isArray(value.highestPriorityApps)) {
+        throw new Error("highestPriorityApps must be an array of GitHub App slugs.");
+      }
+      const apps = value.highestPriorityApps.map((entry) => normalizeLogin(typeof entry === "string" ? entry.trim() : ""));
+      if (apps.some((slug) => !slug)) throw new Error("highestPriorityApps must contain GitHub App slugs, not URLs or queries.");
+      rules.highestPriorityApps = [...new Set(apps)].sort();
+    }
+    return rules;
+  }
+
+  function resolvePriorityRules(saved, local) {
+    const hasSavedWeights = Object.keys(saved.contacts).length || saved.coreRepos.length || saved.adjacentRepos.length;
+    return {
+      ...(hasSavedWeights ? saved : local),
+      highestPriorityApps: saved.highestPriorityApps ?? local.highestPriorityApps ?? DEFAULT_PRIORITY_RULES.highestPriorityApps
     };
   }
 
@@ -242,15 +260,27 @@
       isTodayQuery(url.searchParams.get("query")));
   }
 
+  function isHighestPriorityAppIssue(item, appAuthor, rules) {
+    return item?.type === "issue" && Array.isArray(rules?.highestPriorityApps) && rules.highestPriorityApps.includes(appAuthor);
+  }
+
   function scorePriority(item, {
     now = Date.now(),
     subscribed = false,
     author = "",
+    appAuthor = "",
     summaryResponse = "",
     kev = null,
     contentSignals = null,
+    commentAt = "",
     rules = DEFAULT_PRIORITY_RULES
   } = {}) {
+    if (isHighestPriorityAppIssue(item, appAuthor, rules)) {
+      return {
+        score: 100, tier: "P1", askScore: 0, orgScore: 0, orgMatch: null, recencyScore: 0,
+        qualifies: true, appAuthor, breakdown: `Priority 100/100 (opened by GitHub App ${appAuthor})`
+      };
+    }
     const contacts = rules?.contacts && typeof rules.contacts === "object" ? rules.contacts : DEFAULT_PRIORITY_RULES.contacts;
     const coreRepos = new Set(Array.isArray(rules?.coreRepos) ? rules.coreRepos.map((r) => String(r).toLowerCase()) : []);
     const adjacentRepos = new Set(Array.isArray(rules?.adjacentRepos) ? rules.adjacentRepos.map((r) => String(r).toLowerCase()) : []);
@@ -346,7 +376,11 @@
 
     let recencyScore = 8;
     let isStaleThread = false;
-    const timestamp = item?.dateTime ? Date.parse(item.dateTime) : NaN;
+    // Prefer the comment's own timestamp; a closure timestamp must not be
+    // mistaken for a fresh comment when scoring recency.
+    const commentTime = typeof commentAt === "string" && commentAt ? Date.parse(commentAt) : NaN;
+    const timestamp = Number.isFinite(commentTime) ? commentTime :
+      (item?.dateTime ? Date.parse(item.dateTime) : NaN);
     if (Number.isFinite(timestamp)) {
       const ageHours = Math.max(0, (now - timestamp) / 3600000);
       isStaleThread = ageHours > 14 * 24;
@@ -365,7 +399,10 @@
     if (isStaleThread && reason !== "assign" && summaryResponse !== "needs_response" && !(kev?.directAsk >= 0.65)) {
       rawTotal = Math.round(rawTotal * 0.6);
     }
-    if (isClosedOrMerged && summaryResponse !== "needs_response" && !(kev?.directAsk >= 0.65)) {
+    if (isClosedOrMerged && (isStaleThread || summaryResponse === "fyi" || !(kev?.directAsk >= 0.65))) {
+      // A closed/merged item stays penalized even when a model labeled an old
+      // comment "needs_response" or triage saw a high-confidence direct ask;
+      // the closure itself is the newest signal.
       rawTotal = Math.round(rawTotal * 0.45);
     }
 
@@ -403,6 +440,7 @@
     now = Date.now(),
     subscribed = false,
     author = "",
+    appAuthor = "",
     summaryResponse = "",
     kev = null,
     contentSignals = null,
@@ -410,7 +448,8 @@
   } = {}) {
     const urgentContent = contentSignals?.resolved !== true &&
       (contentSignals?.blocker === true || !!String(contentSignals?.deadline || "").trim());
-    if (subscribed || summaryResponse === "needs_response" || kev?.response === "needs_response" || urgentContent) {
+    if (subscribed || isHighestPriorityAppIssue(item, appAuthor, rules) ||
+        summaryResponse === "needs_response" || kev?.response === "needs_response" || urgentContent) {
       return { sweepable: false, bucket: "", label: "" };
     }
     const reason = String(item?.reason || "").trim().toLowerCase().replace(/[_ ]+/g, "-");
@@ -464,6 +503,41 @@
     return { id: "thread", url: item.url, key: item.key };
   }
 
+  // A notification whose newest signal is a bare structured state change
+  // (closed/merged) with no comment newer than or accompanying that event
+  // needs no AI summary. Return a deterministic FYI record, or null when the
+  // item still has a fresh comment or the state is unknown.
+  function stateOnlyClosureSummary(item, loaded) {
+    const event = loaded?.timelineEvent;
+    const eventKind = String(event?.event || "").trim().toLowerCase();
+    if (eventKind !== "closed" && eventKind !== "merged") return null;
+    const state = String(loaded?.state || item?.state || "").trim().toLowerCase();
+    if (state !== "closed" && state !== "merged") return null;
+    const eventTime = event?.dateTime ? Date.parse(event.dateTime) : NaN;
+    const commentAt = typeof loaded?.commentAt === "string" && loaded.commentAt ? loaded.commentAt :
+      (typeof loaded?.dateTime === "string" ? loaded.dateTime : "");
+    const commentTime = commentAt ? Date.parse(commentAt) : NaN;
+    // A comment newer than (or simultaneous with) the closure is a real ask.
+    if (Number.isFinite(commentTime) && (!Number.isFinite(eventTime) || commentTime > eventTime)) {
+      return null;
+    }
+    const isPull = String(item?.type || "").toLowerCase() === "pull";
+    const actorLogin = cleanText(event?.actor || "", 60);
+    const actor = actorLogin ? `@${actorLogin}` : "Someone";
+    const verb = eventKind === "merged" ? "merged" : "closed";
+    const noun = isPull ? "pull request" : "issue";
+    const stateReason = String(event?.stateReason || "").trim().toLowerCase();
+    const reasonNote = stateReason === "not_planned" ? " as not planned" :
+      stateReason === "completed" ? " as completed" : "";
+    return {
+      summary: `${actor} ${verb} this ${noun}${reasonNote}. No newer comment asks for anything.`,
+      action: "",
+      response: "fyi",
+      evidence: "",
+      deterministic: true
+    };
+  }
+
   return {
     ORIGIN,
     FILTER_HASH,
@@ -495,7 +569,9 @@
     isTodayQuery,
     isTodayView,
     validatePriorityRules,
+    resolvePriorityRules,
     scorePriority,
+    stateOnlyClosureSummary,
     classifySweep,
     commentTarget,
     summaryTarget

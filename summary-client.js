@@ -26,7 +26,7 @@
           finish(error);
         }
       }, 15000);
-      const timeout = setTimeout(() => finish(new Error("The local summary took too long. Check your local model server, then retry.")), 180000);
+      const timeout = setTimeout(() => finish(new Error("The summary took too long. Check the provider's connection in AI settings, then retry.")), 180000);
 
       function finish(error, value) {
         if (finished) return;
@@ -45,12 +45,18 @@
       }
       function disconnect() {
         const detail = runtime.lastError?.message;
-        finish(new Error(detail || "The local summary connection closed. Refresh this tab and retry."));
+        finish(new Error(detail || "The summary connection closed. Refresh this tab and retry."));
       }
       function receive(response) {
         if (response?.type === "progress") onProgress(response.message);
         else if (response?.type === "result") finish(null, response.value);
-        else finish(new Error(response?.message || "The local model returned an unreadable response. Retry the summary."));
+        else {
+          const error = new Error(response?.message || "The model returned an unreadable response. Retry the summary.");
+          // Preserve the HTTP status so the page can classify provider-wide
+          // auth failures instead of blaming a local server.
+          if (typeof response?.status === "number") error.status = response.status;
+          finish(error);
+        }
       }
       port.onMessage.addListener(receive);
       port.onDisconnect.addListener(disconnect);

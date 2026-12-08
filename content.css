@@ -466,6 +466,16 @@
   border-color: var(--gns-accent);
 }
 
+.gns-updates-chip {
+  border-color: var(--borderColor-success-muted, var(--color-success-muted, rgba(65, 179, 105, 0.4)));
+  background: var(--bgColor-success-muted, var(--color-success-subtle, #dafbe1));
+  color: var(--color-success-fg, #1a7f37);
+}
+
+.gns-updates-chip:hover {
+  border-color: var(--color-success-fg, #1a7f37);
+}
+
 .gns-actions {
   display: flex;
   flex-wrap: wrap;

@@ -15,7 +15,7 @@ function event() {
   };
 }
 
-function harness() {
+function harness(summaryOverrides = {}) {
   const id = "test-extension";
   const state = {
     allowed: true, model: "local-model", subscribed: true, calls: [], waits: [], hold: false, active: 0, peak: 0
@@ -32,8 +32,13 @@ function harness() {
   const summary = {
     ...summaryApi,
     PERMISSION_ORIGIN: "http://127.0.0.1/*",
-    listModels: async () => {
+    listModels: async ({ provider } = {}) => {
       state.calls.push("models");
+      if (provider) {
+        // Local-fallback probes: report a valid local model for every engine.
+        const id = provider === "ollama" ? state.model : "local-fallback-model";
+        return [{ id, name: id, model: id, size: 7150000000, details: { format: "gguf" }, capabilities: ["completion"] }];
+      }
       return [{ id: state.model, size: 100 }];
     },
     summarize: async (input, { signal }) => {
@@ -51,6 +56,7 @@ function harness() {
       }
     }
   };
+  Object.assign(summary, summaryOverrides);
   const values = {};
   chrome.storage.local = {
     get: async (keys) => keys === null ? { ...values } :
@@ -64,7 +70,7 @@ function harness() {
     list: async () => state.subscribed ? [{ key: "acme/console#42" }] : []
   };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, "../background.js"), "utf8"), {
-    chrome, console, AbortController, setTimeout, importScripts() {},
+    chrome, console, AbortController, AbortSignal, setTimeout, importScripts() {},
     GitHubSubscriptions: core, GitHubSubscriptionSummary: summary,
     GitHubSubscriptionStore: {
       ...storeApi,
@@ -332,4 +338,48 @@ test("local-state actions enforce the sender boundary, account, and subscription
   h.state.subscribed = false;
   assert.equal((await h.send(message)).ok, false);
   h.close();
+});
+
+test("a cloud auth failure surfaces without probing local fallbacks while other failures fall back", async () => {
+  // 401 from the cloud provider: the real auth error surfaces, no local probes.
+  const authHarness = harness({
+    summarize: async () => {
+      const error = new Error("OpenAI rejected the API token (HTTP 401). Check your token or permissions in AI settings, then retry.");
+      error.status = 401;
+      throw error;
+    }
+  });
+  authHarness.state.model = "openai:gpt-5.6-sol";
+  const authPort = authHarness.connect();
+  authPort.onMessage.emit({ ...input, model: "openai:gpt-5.6-sol" });
+  await waitFor(() => authPort.messages.some((message) => message.type === "error"));
+  assert.match(authPort.messages.at(-1).message, /HTTP 401/);
+  assert.equal(authPort.messages.at(-1).status, 401,
+    "the HTTP status survives to the page so it can classify provider-wide failures");
+  assert.equal(authHarness.state.calls.filter((call) => call === "models").length, 0,
+    "auth failures must not trigger local fallback probes");
+  authHarness.close();
+
+  // 503 from the cloud provider: a parallel local probe finds a fallback model.
+  const busyHarness = harness({
+    summarize: async (source) => {
+      if (summaryApi.providerForModel(source.model) !== "ollama") {
+        const error = new Error("OpenAI is rate-limited or busy (HTTP 503).");
+        error.status = 503;
+        throw error;
+      }
+      return { summary: "A useful summary.", action: "", response: "fyi", evidence: "" };
+    }
+  });
+  busyHarness.state.model = "openai:gpt-5.6-sol";
+  const busyPort = busyHarness.connect();
+  busyPort.onMessage.emit({ ...input, model: "openai:gpt-5.6-sol" });
+  await waitFor(() => busyPort.messages.some((message) => message.type === "result" || message.type === "error"));
+  const last = busyPort.messages.at(-1);
+  assert.equal(last.type, "result", `expected a local fallback result, got ${JSON.stringify(last)}`);
+  assert.equal(last.value.usedModel, "local-fallback-model");
+  assert.match(last.value.fallbackWarning, /local-fallback-model/);
+  assert.ok(busyHarness.state.calls.some((call) => call === "models"),
+    "a non-auth cloud failure still probes local engines");
+  busyHarness.close();
 });

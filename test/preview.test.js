@@ -91,3 +91,54 @@ test("raw markdown drops hidden template comments but keeps quotes and code", ()
     "> We should drop Safari 15.\n\nI disagree.\n```\nlog @sam\n```"
   );
 });
+
+test("readComment reports issue state and the latest timeline event beside the comment", () => {
+  const payload = {
+    payload: {
+      issue: {
+        title: "Something broke", number: 5584, state: "CLOSED", stateReason: "not_planned",
+        author: { login: "octocat" }, createdAt: "2026-10-01T00:00:00Z",
+        body: "Please take a look."
+      },
+      timelineItems: {
+        nodes: [
+          {
+            __typename: "IssueComment", databaseId: 123, author: { login: "octocat" },
+            createdAt: "2026-10-10T00:00:00Z", url: "https://github.com/acme/console/issues/5584#issuecomment-123",
+            body: "@gav take a look at this."
+          },
+          { __typename: "IssueReopenedEvent", actor: { login: "rev" }, createdAt: "2026-11-01T00:00:00Z" },
+          {
+            __typename: "IssueClosedEvent", actor: { login: "rev" },
+            createdAt: "2026-11-29T00:00:00Z", stateReason: "not_planned"
+          }
+        ]
+      }
+    }
+  };
+  const document = {
+    querySelector: () => null,
+    getElementById: () => null,
+    querySelectorAll: (selector) =>
+      selector.startsWith("script") ? [{ textContent: JSON.stringify(payload) }] : []
+  };
+  const issueTarget = core.commentTarget("/acme/console/issues/5584?notification_referrer_id=demo#issuecomment-123");
+  const result = preview.readComment(document, issueTarget, { allowFallback: true });
+  assert.ok(result, "the embedded comment is extracted");
+  assert.match(result.text, /take a look at this/);
+  assert.equal(result.state, "closed");
+  assert.ok(result.timelineEvent, "the latest structured timeline event is reported");
+  assert.equal(result.timelineEvent.event, "closed", "the most recent event wins over an older reopen");
+  assert.equal(result.timelineEvent.actor, "rev");
+  assert.equal(result.timelineEvent.dateTime, "2026-11-29T00:00:00Z");
+  assert.equal(result.timelineEvent.stateReason, "not_planned");
+
+  // End to end: this exact page short-circuits the AI as a state-only closure.
+  const deterministic = core.stateOnlyClosureSummary(
+    { key: "acme/console#5584", type: "issue", state: "closed" },
+    { state: result.state, timelineEvent: result.timelineEvent, dateTime: result.dateTime }
+  );
+  assert.ok(deterministic, "a stale comment plus a bare closure is a deterministic FYI");
+  assert.equal(deterministic.response, "fyi");
+  assert.match(deterministic.summary, /@rev closed this issue as not planned/);
+});

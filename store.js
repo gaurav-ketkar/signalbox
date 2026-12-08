@@ -16,6 +16,11 @@
   const DETAILS_RECHECK_MS = 60 * 60 * 1000;
   const CACHE_RESET_KEY = "summary-cache:reset";
   const REVIEW_RESET_KEY = "review:reset";
+  // Inbox scan caches live in chrome.storage.local beside the saved summaries
+  // so a morning full scan survives browser restarts. Clearing local data
+  // removes them as well.
+  const SCAN_CACHE_PREFIX = "scan-cache:v1:";
+  const QUIET_CACHE_PREFIX = "quiet-cache:v1:";
   const CACHE_LIMIT = 200;
   const CACHE_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 
@@ -418,6 +423,9 @@
       const marker = kind === "summaries" ? CACHE_RESET_KEY : REVIEW_RESET_KEY;
       const values = await area.get(null);
       const keys = Object.keys(values).filter((key) => key.startsWith(prefix));
+      if (kind === "summaries") {
+        keys.push(...Object.keys(values).filter((key) => key.startsWith(SCAN_CACHE_PREFIX) || key.startsWith(QUIET_CACHE_PREFIX)));
+      }
       if (keys.length) await area.remove(keys);
       await area.set({ [marker]: crypto.randomUUID() });
       return keys.length;
@@ -462,6 +470,7 @@
   return {
     createStore, readDetails, isSubscriptionChange, isDetailsChange, isFilterChange, isPriorityRulesChange, isSummaryChange, isReviewChange, isCacheChange,
     activityToken, validateActivity, sourceFingerprint, reviewKey, cacheKey,
-    REVIEW_PREFIX, CACHE_PREFIX, DETAILS_PREFIX, DETAILS_RECHECK_MS, CACHE_RESET_KEY, REVIEW_RESET_KEY, CACHE_LIMIT, CACHE_AGE_MS
+    REVIEW_PREFIX, CACHE_PREFIX, DETAILS_PREFIX, DETAILS_RECHECK_MS, CACHE_RESET_KEY, REVIEW_RESET_KEY, CACHE_LIMIT, CACHE_AGE_MS,
+    SCAN_CACHE_PREFIX, QUIET_CACHE_PREFIX
   };
 });

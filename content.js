@@ -25,8 +25,8 @@
   let loadVersion = 0;
   let view = null;
   let nativeView = null;
-  const SCAN_CACHE_PREFIX = "scan-cache:v1:";
-  const QUIET_CACHE_PREFIX = "quiet-cache:v1:";
+  const SCAN_CACHE_PREFIX = storeApi.SCAN_CACHE_PREFIX || "scan-cache:v1:";
+  const QUIET_CACHE_PREFIX = storeApi.QUIET_CACHE_PREFIX || "quiet-cache:v1:";
   const QUIET_PARALLEL = 3;
   const QUIET_STATES = { open: "Open", closed: "Closed", merged: "Merged", draft: "Draft" };
   const TODAY_BRIEFING_PREFIX = "today-briefing:v2:";
@@ -37,7 +37,12 @@
     { response: "fyi", label: "FYI" }
   ];
   const SCAN_CACHE_MS = 10 * 60 * 1000;
-  const PRIORITY_CACHE_MS = 4 * 60 * 60 * 1000;
+  // Per-view scan cache freshness. Subscriptions change slowly, so a morning
+  // scan stays usable for hours; Priority reuses the same-day full scan and
+  // only checks page 1 incrementally between full rescans.
+  const SUBSCRIPTIONS_CACHE_MS = 3 * 60 * 60 * 1000;
+  const PRIORITY_FULL_CACHE_MS = 6 * 60 * 60 * 1000;
+  const PRIORITY_DELTA_MS = 15 * 60 * 1000;
   const DETAILS_ROUND_GAP_MS = 30 * 1000;
   const memorySummaries = new Map();
   const memoryBriefings = new Map();
@@ -99,10 +104,17 @@
   function isFreshScanCache(current, checkedAt, now = Date.now()) {
     const age = now - checkedAt;
     if (!Number.isFinite(age) || age < 0) return false;
-    if (current?.mode === "priority" || current?.mode === "today") {
-      return age < PRIORITY_CACHE_MS && sameLocalDay(checkedAt, now);
-    }
+    if (current?.mode === "today") return sameLocalDay(checkedAt, now);
+    if (current?.mode === "priority") return age < PRIORITY_FULL_CACHE_MS && sameLocalDay(checkedAt, now);
+    if (current?.mode === "subscriptions") return age < SUBSCRIPTIONS_CACHE_MS && sameLocalDay(checkedAt, now);
     return age < SCAN_CACHE_MS;
+  }
+
+  // Last time page 1 was checked for genuinely new activity, falling back to
+  // the full-scan time so a never-delta-checked cache counts as due.
+  function deltaCheckedTime(current) {
+    return Number.isFinite(current?.deltaCheckedAt) && current.deltaCheckedAt > 0 ?
+      current.deltaCheckedAt : current?.checkedAt || 0;
   }
 
   function element(tag, className, text) {
@@ -208,9 +220,11 @@
       now,
       subscribed: subscriptions.has(item.key),
       author: current?.authors?.get(item.key) || "",
+      appAuthor: current?.appAuthors?.get(item.key) || "",
       summaryResponse: current?.responses?.get(item.key) || "",
       kev: current?.kevScores?.get(item.key) || null,
       contentSignals: current?.contentSignals?.get(item.key) || null,
+      commentAt: current?.commentTimes?.get(item.key) || "",
       rules: priorityRules
     });
   }
@@ -222,14 +236,19 @@
     return scoreItem(current, item);
   }
 
+  function comparePriorityEntries(left, right) {
+    return Number(Boolean(right.priority.appAuthor)) - Number(Boolean(left.priority.appAuthor)) ||
+      right.priority.score - left.priority.score ||
+      itemTime(right.item) - itemTime(left.item);
+  }
+
   function lockPrioritySnapshot(current) {
     if (!current || current.priorityOrder?.length) return;
     const now = Date.now();
     const entries = [...current.items.values()]
       .map((item) => ({ item, priority: scoreItem(current, item, now) }))
       .filter(({ priority }) => priority.qualifies)
-      .sort((left, right) => right.priority.score - left.priority.score ||
-        (Date.parse(right.item.dateTime || "") || 0) - (Date.parse(left.item.dateTime || "") || 0));
+      .sort(comparePriorityEntries);
     current.priorityOrder = entries.map(({ item }) => item.key);
     current.prioritySnapshot = new Map(entries.map(({ item, priority }) => [item.key, priority]));
     current.snapshotAt = now;
@@ -256,6 +275,76 @@
 
   function resortPriority(current) {
     if (!current) return;
+    current.priorityOrder = null;
+    current.prioritySnapshot = null;
+    lockPrioritySnapshot(current);
+    saveScanCache(current);
+    renderView(current);
+  }
+
+  // Background page-1 delta check for Priority: fold genuinely new or newly
+  // active page-1 items into the cached items without touching the locked
+  // snapshot, then offer an Apply chip instead of re-sorting under the reader.
+  function mergeDeltaItems(current, items) {
+    let updates = 0;
+    for (const item of items) {
+      const previous = current.items.get(item.key);
+      if (!previous) {
+        current.items.set(item.key, item);
+        if (!current.deltaKeys.has(item.key)) current.deltaKeys.add(item.key);
+        updates += 1;
+        continue;
+      }
+      const previousTime = Date.parse(previous.dateTime || "") || 0;
+      const nextTime = Date.parse(item.dateTime || "") || 0;
+      const newer = nextTime > previousTime || storeApi.activityToken(item) !== storeApi.activityToken(previous);
+      const flippedToUnread = !previous.unread && item.unread;
+      if (newer || flippedToUnread) {
+        current.items.set(item.key, item);
+        if (!current.deltaKeys.has(item.key)) {
+          current.deltaKeys.add(item.key);
+          updates += 1;
+        }
+      }
+    }
+    return updates;
+  }
+
+  function deltaCheckDue(current) {
+    if (!current || current.mode !== "priority" || !current.state.complete || current.state.running) return false;
+    if (!isFreshScanCache(current, current.checkedAt)) return false;
+    // A failed delta check backs off for one window instead of retrying on every render.
+    if (current.deltaFailedAt && Date.now() - current.deltaFailedAt < PRIORITY_DELTA_MS) return false;
+    const last = deltaCheckedTime(current);
+    return last > 0 && Date.now() - last >= PRIORITY_DELTA_MS;
+  }
+
+  async function runDeltaCheck(current) {
+    if (current.deltaRunning || !deltaCheckDue(current)) return;
+    current.deltaRunning = true;
+    const controller = new AbortController();
+    current.deltaController = controller;
+    try {
+      // Always read live HTML; the initial document DOM may be stale.
+      const page = await loadPage(current, INBOX, controller.signal, { skipDocument: true });
+      if (view !== current || controller.signal.aborted) return;
+      mergeDeltaItems(current, Array.isArray(page?.items) ? page.items : []);
+      current.deltaCheckedAt = Date.now();
+      current.deltaFailedAt = 0;
+      saveScanCache(current);
+      if (view === current) renderView(current);
+    } catch {
+      current.deltaFailedAt = Date.now();
+      // A failed delta check is ignored quietly; the cached view stays intact.
+    } finally {
+      current.deltaRunning = false;
+      current.deltaController = null;
+    }
+  }
+
+  function applyDeltaUpdates(current) {
+    if (!current || !current.deltaKeys.size) return;
+    current.deltaKeys.clear();
     current.priorityOrder = null;
     current.prioritySnapshot = null;
     lockPrioritySnapshot(current);
@@ -296,6 +385,11 @@
     if (signals) current.contentSignals?.set(item.key, signals);
     else current.contentSignals?.delete(item.key);
     if (current.authors && record.author) current.authors.set(item.key, record.author);
+    // record.dateTime is the comment's own timestamp; keep it so recency uses
+    // the comment time rather than the notification/closure time.
+    if (current.commentTimes && record.dateTime && Number.isFinite(Date.parse(record.dateTime))) {
+      current.commentTimes.set(item.key, record.dateTime);
+    }
     return response;
   }
 
@@ -319,6 +413,7 @@
     return core.classifySweep(item, {
       subscribed: subscriptions.has(item.key),
       author: current?.authors?.get(item.key) || "",
+      appAuthor: current?.appAuthors?.get(item.key) || "",
       summaryResponse: current?.responses?.get(item.key) || "",
       kev: current?.kevScores?.get(item.key) || null,
       rules: priorityRules
@@ -351,7 +446,7 @@
   }
 
   async function sweepNotifications(current, bucket) {
-    if (!current || current.sweeping) return;
+    if (!current || current.sweeping || (current.priorityApps?.length && !current.state.complete)) return;
     const allItems = [...current.items.values()];
     const targets = allItems.filter((item) => {
       const info = classifyItemSweep(current, item);
@@ -613,33 +708,26 @@
   let localFilePriorityRules = null;
   async function loadDefaultPriorityRules() {
     if (localFilePriorityRules) return localFilePriorityRules;
-    try {
-      const response = await chrome.runtime.sendMessage({ type: "gns:get-local-priority-rules" });
-      if (response?.ok && response.value) {
-        localFilePriorityRules = core.validatePriorityRules(response.value);
-        return localFilePriorityRules;
-      }
-    } catch {
-      // Fall back to empty rules when service worker or local file is unavailable.
-    }
-    localFilePriorityRules = core.DEFAULT_PRIORITY_RULES;
+    const response = await chrome.runtime.sendMessage({ type: "gns:get-local-priority-rules" });
+    if (!response?.ok) throw new Error(response?.error || "Could not load local priority rules. Reload the extension and retry.");
+    localFilePriorityRules = core.validatePriorityRules(response.value);
     return localFilePriorityRules;
   }
 
   async function loadSubscriptions() {
     const version = ++loadVersion;
     try {
-      const [items, savedFilter, savedRules] = await Promise.all([
+      const [items, savedFilter, savedRules, localRules] = await Promise.all([
         store.list(),
         store.getFilter(),
-        store.getPriorityRules ? store.getPriorityRules() : Promise.resolve(core.DEFAULT_PRIORITY_RULES)
+        store.getPriorityRules(),
+        loadDefaultPriorityRules()
       ]);
       if (version !== loadVersion) return;
       subscriptions = new Map(items.map((item) => [item.key, item]));
       filter = savedFilter;
-      const hasStoredRules = Object.keys(savedRules.contacts || {}).length > 0 ||
-        (savedRules.coreRepos?.length || 0) > 0 || (savedRules.adjacentRepos?.length || 0) > 0;
-      priorityRules = hasStoredRules ? savedRules : await loadDefaultPriorityRules();
+      priorityRules = core.resolvePriorityRules(savedRules, localRules);
+      if (view?.priorityApps && view.priorityApps.join(",") !== priorityAppsForMode(view.mode).join(",")) stopView();
       storageError = "";
       ready = true;
       reconcile();
@@ -1231,6 +1319,10 @@
       if (view) resortPriority(view);
     });
     resort.hidden = true;
+    const updates = button("", "gns-resort gns-updates-chip", () => {
+      if (view) applyDeltaUpdates(view);
+    });
+    updates.hidden = true;
     const actions = element("div", "gns-actions gns-header-actions");
 
     const status = element("p", "gns-status");
@@ -1305,7 +1397,7 @@
       menuSection("", note)
     );
     menuWrap.append(menu, menuPanel);
-    heading.append(title, count, live, pause, resort);
+    heading.append(title, count, live, pause, resort, updates);
     actions.append(undo, summarize, refresh, menuWrap);
     header.append(heading, actions);
 
@@ -1407,9 +1499,10 @@
       mode, panel, title, nativeRoot: root, count, live, status, pause, unidentified, listeners, menuButton: menu, refresh, errorNode: error, list, empty,
       emptyTitle, emptyText, add, state: scanner.createState(INBOX), items: new Map(),
       rendered: new Map(), controller: null, previewController: new AbortController(), commentTools: new Map(),
-      authors: new Map(), responses: new Map(), kevScores: new Map(), kevOffline: false, kevDone: false,
-      contentSignals: new Map(), priorityOrder: null, prioritySnapshot: null, snapshotAt: 0,
-      resort, closeCallsStarted: false,
+      authors: new Map(), appAuthors: new Map(), responses: new Map(), kevScores: new Map(), kevOffline: false, kevDone: false,
+      contentSignals: new Map(), commentTimes: new Map(), summaryCooldownUntil: 0,
+      priorityOrder: null, prioritySnapshot: null, snapshotAt: 0,
+      resort, updates, closeCallsStarted: false,
       briefingCard, briefingStatus, briefingWarning, briefingHeadline, briefingBody, briefingMeta, briefingRegenerate,
       briefingKey: "", briefingResult: null, briefingError: "", briefingRequest: null,
       sweepBar, sweepReview, sweepTeam, sweepParticipating, sweepAll, sweepStatus, sweeping: false, sweepMessage: "",
@@ -1422,6 +1515,7 @@
       modelCheckPromise: null, modelCheckModel: "", summariesPaused: false,
       paused: false, error: "", started: false, scanned: new Map(), cacheLoaded: false, checkedAt: 0,
       quiet: new Map(), quietPending: new Set(), quietRunning: false, quietCache: null, quietError: "", fresh: false,
+      deltaCheckedAt: 0, deltaKeys: new Set(), deltaFailedAt: 0, deltaRunning: false, deltaController: null, snapshots: {},
       useDocument: !location.search, signature: mode + "|" + location.pathname + location.search + "|" + signedInLogin()
     };
   }
@@ -1480,6 +1574,8 @@
       responses: new Map(),
       kevScores: new Map(),
       contentSignals: new Map(),
+      commentTimes: new Map(),
+      summaryCooldownUntil: 0,
       kevOffline: false,
       summaryNote,
       summarize,
@@ -1596,7 +1692,10 @@
           return [];
         }
         throw error;
-      }).finally(() => {
+      });
+      // Keep the resolved promise so a successful model check is not re-run;
+      // clear it only when the check itself failed.
+      check.catch(() => {
         if (current.modelCheckPromise === check) {
           current.modelCheckPromise = null;
           current.modelCheckModel = "";
@@ -1666,6 +1765,18 @@
     }
     current.summaryQueue.length = 0;
     renderSummaryControls(current);
+  }
+
+  // True provider-wide failures (auth, unreachable, config) justify stopping the
+  // whole queue; a single item's own summarization error should not.
+  function isProviderWideSummaryError(error) {
+    if (!error) return false;
+    if (error.status === 401 || error.status === 403) return true;
+    // Provider-wide failures only: a per-row problem such as a missing exact
+    // comment link must never stop the rest of the queue.
+    return /Allow this extension to access|origin access|denied this extension|Could not reach|unreachable|is not running|Make sure (its|Ollama|the) server is running|API token|rejected the token|missing or invalid API token|model unavailable|model setting changed|settings changed|subscription or model changed/i.test(
+      String(error.message || "")
+    );
   }
 
   function commentTools(item, current) {
@@ -2000,7 +2111,7 @@
       ].filter(Boolean).join(" ");
       setText(aiCaution, cautions);
       setText(aiMetadata, [`${result.response === "needs_response" ? "Needs your response" :
-        result.response === "fyi" ? "FYI" : "Recipient unclear"} (${isCloud ? "cloud AI" : "local AI"})`,
+        result.response === "fyi" ? "FYI" : "Recipient unclear"} (${record.deterministic ? "state-only closure" : isCloud ? "cloud AI" : "local AI"})`,
       record.author ? `Source: ${record.author.startsWith("@") ? record.author : "@" + record.author}` : "Source author unavailable",
       record.dateTime ? new Date(record.dateTime).toLocaleString() : ""].filter(Boolean).join(" / "));
       const when = new Date(record.checkedAt).toLocaleString();
@@ -2101,7 +2212,8 @@
           ["loading", "queued", "running", "unavailable"].includes(phase) || lifetime.signal.aborted) return;
       const visitKey = tabCheckKey(current.viewer, summarySettings.model, item.key, storeApi.activityToken(item));
       if (automatic && (!["idle", "done"].includes(phase) || current.summariesPaused || summarySettings.manualOnly ||
-          !current.reviewsReady || caughtUp(current, item) || automaticAttempted || checkedInThisTab.has(visitKey))) return;
+          !current.reviewsReady || caughtUp(current, item) || automaticAttempted || checkedInThisTab.has(visitKey) ||
+          (current.summaryCooldownUntil && Date.now() < current.summaryCooldownUntil))) return;
       automaticAttempted = true;
       checkedInThisTab.add(visitKey);
       const recheck = phase === "done";
@@ -2135,6 +2247,37 @@
           const loaded = await getSummarySource(recheck && !(automatic && item.quietSource));
           signal.throwIfAborted();
           if (current.authors && loaded.author) current.authors.set(item.key, loaded.author);
+          // A pure structured state-only closure with no newer comment needs no
+          // AI call; short-circuit with a deterministic FYI record.
+          const deterministic = core.stateOnlyClosureSummary?.(item, loaded);
+          if (deterministic) {
+            if (current.commentTimes && loaded.dateTime && Number.isFinite(Date.parse(loaded.dateTime))) {
+              current.commentTimes.set(item.key, loaded.dateTime);
+            }
+            const deterministicRecord = {
+              viewer: current.viewer,
+              href: `${target.url}#${target.id}`,
+              model: "",
+              summaryVersion: summaryApi.SUMMARY_VERSION,
+              fingerprint: "",
+              activity: storeApi.activityToken(item),
+              result: deterministic,
+              author: loaded.author,
+              dateTime: loaded.dateTime || "",
+              truncated: false,
+              generatedAt: Date.now(),
+              checkedAt: Date.now(),
+              reused: false,
+              persisted: false,
+              deterministic: true
+            };
+            const detMemKey = memorySummaryKey(current.viewer, model, item.key);
+            if (detMemKey) memorySummaries.set(detMemKey, deterministicRecord);
+            checkedInThisTab.add(tabCheckKey(current.viewer, model, item.key, storeApi.activityToken(item)));
+            showSummary(deterministicRecord, true);
+            if (details.open) void loadPreview();
+            return;
+          }
           if (!current.kevOffline && !current.kevScores?.has(item.key)) {
             summaryClient.request({
               type: "triage",
@@ -2169,6 +2312,9 @@
             type: "summarize", model, href: summaryHref, title: core.cleanText(item.title, 500),
             viewer: current.viewer, activity: storeApi.activityToken(item),
             author: loaded.author, dateTime: loaded.dateTime, text: loaded.text, truncated: loaded.truncated,
+            ...(item.state ? { state: item.state } : {}),
+            ...(item.reason ? { reason: item.reason } : {}),
+            ...(item.dateTime ? { notifiedAt: item.dateTime } : {}),
             tokens, contextWindow: current.contextWindow || summaryApi.contextWindowForModel(model),
             priority: priorityScore
           }, {
@@ -2188,6 +2334,12 @@
           if (signal.aborted) return;
           phase = "error";
           let message = errorText(error);
+          const rawMessage = String(error?.message || "");
+          // A rate-limit or provider cooldown should pause automatic work, but a
+          // single item's own failure must not abort the rest of the queue.
+          if (/rate-limit|HTTP 429|too many requests/i.test(rawMessage)) {
+            current.summaryCooldownUntil = Date.now() + 120000;
+          }
           if (cached && current.viewer) {
             try {
               await localAction({ type: "gns:discard-summary", viewer: current.viewer, item });
@@ -2197,7 +2349,10 @@
             }
           }
           setText(aiStatus, message);
-          stopSummaries(current, item.key, message);
+          // Only true provider-wide/auth/unreachable errors stop the whole queue.
+          if (isProviderWideSummaryError(error)) {
+            stopSummaries(current, item.key, message);
+          }
         } finally {
           if (summaryRequest === controller) {
             summaryRequest = null;
@@ -2789,8 +2944,7 @@
         [...current.items.values()]
           .map((item) => ({ item, priority: computeItemPriority(current, item) }))
           .filter(({ priority }) => priority.qualifies)
-          .sort((left, right) => right.priority.score - left.priority.score ||
-            (Date.parse(right.item.dateTime || "") || 0) - (Date.parse(left.item.dateTime || "") || 0))
+          .sort(comparePriorityEntries)
           .map(({ item }) => item));
     const matches = !ready ? [] : isToday ?
       allPriorityMatches.filter((item) => computeItemPriority(current, item).tier === "P1") :
@@ -2942,7 +3096,7 @@
         if (info.sweepable && Object.hasOwn(buckets, info.bucket)) buckets[info.bucket] += 1;
       }
       const totalSweep = buckets["review-requested"] + buckets["team-mention"] + buckets["stale-participating"];
-      current.sweepBar.hidden = !ready || (totalSweep === 0 && !current.sweepMessage);
+      current.sweepBar.hidden = !ready || (current.priorityApps?.length > 0 && !current.state.complete) || (totalSweep === 0 && !current.sweepMessage);
       current.sweepReview.hidden = buckets["review-requested"] === 0;
       current.sweepReview.disabled = current.sweeping || buckets["review-requested"] === 0;
       setText(current.sweepReview, `Review requested (${buckets["review-requested"]})`);
@@ -2964,6 +3118,18 @@
       current.resort.title = `Summaries changed the priority of ${moved} ${moved === 1 ? "notification" : "notifications"}. Re-sort to update the list. The order stays put until you choose this.`;
       current.resort.setAttribute("aria-label", current.resort.title);
     }
+    if (current.updates) {
+      const deltaCount = isPriority && current.mode === "priority" ? current.deltaKeys.size : 0;
+      current.updates.hidden = !ready || !deltaCount;
+      if (deltaCount) {
+        setText(current.updates, `${deltaCount} ${deltaCount === 1 ? "update" : "updates"} · Apply`);
+        current.updates.title = `${deltaCount} ${deltaCount === 1 ? "notification has" : "notifications have"} new or updated activity since this list was checked. Apply to re-rank without a full search. The order stays put until you choose this.`;
+        current.updates.setAttribute("aria-label", current.updates.title);
+      }
+    }
+    if (isPriority && current.mode === "priority" && current.state.complete && !current.state.running) {
+      void runDeltaCheck(current);
+    }
     renderLive(current);
     if (!isPriority && current.state.complete) void loadQuietItems(current);
     if (isToday) {
@@ -2983,6 +3149,8 @@
     const model = summarySettings.model;
     if (!model || summarySettingsError || !summarySettings.automatic || summarySettings.manualOnly ||
         current.summariesPaused || !current.viewer || !current.reviewsReady) return;
+    // Never burst close-call summaries during a provider cooldown.
+    if (current.summaryCooldownUntil && Date.now() < current.summaryCooldownUntil) return;
     current.closeCallsStarted = true;
     const cutoff = current.mode === "today" ? 70 : core.PRIORITY_THRESHOLD;
     const shown = new Set(current.mode === "today" ?
@@ -2994,7 +3162,7 @@
       .map((item) => ({ item, score: scoreItem(current, item).score }))
       .filter(({ score }) => score >= cutoff - 15 && score < cutoff)
       .sort((left, right) => right.score - left.score)
-      .slice(0, 12);
+      .slice(0, 5);
     const signal = current.previewController.signal;
     let changed = false;
     for (const { item, score } of candidates) {
@@ -3028,6 +3196,38 @@
             void restoreUnreadState(item);
             if (!loaded || signal.aborted || view !== current) return;
             if (loaded.author) current.authors.set(item.key, loaded.author);
+            // A pure state-only closure short-circuits without an AI call here
+            // too, so close-call summaries never burst for bare closures.
+            const deterministic = core.stateOnlyClosureSummary?.(item, loaded);
+            if (deterministic) {
+              if (current.commentTimes && loaded.dateTime && Number.isFinite(Date.parse(loaded.dateTime))) {
+                current.commentTimes.set(item.key, loaded.dateTime);
+              }
+              const deterministicRecord = {
+                viewer: current.viewer,
+                href: `${target.url}#${target.id}`,
+                model: "",
+                summaryVersion: summaryApi.SUMMARY_VERSION,
+                fingerprint: "",
+                activity,
+                result: deterministic,
+                author: loaded.author,
+                dateTime: loaded.dateTime || "",
+                truncated: false,
+                generatedAt: Date.now(),
+                checkedAt: Date.now(),
+                reused: false,
+                persisted: false,
+                deterministic: true
+              };
+              const detMemKey = memorySummaryKey(current.viewer, model, item.key);
+              if (detMemKey) memorySummaries.set(detMemKey, deterministicRecord);
+              checkedInThisTab.add(tabCheckKey(current.viewer, model, item.key, activity));
+              applySummaryRecord(current, item, deterministicRecord);
+              saveScanCache(current);
+              renderView(current);
+              return;
+            }
             const title = core.cleanText(item.title, 500);
             const tokens = summaryApi.estimateTokens({
               title, author: loaded.author, viewer: current.viewer, text: loaded.text, truncated: loaded.truncated
@@ -3036,6 +3236,9 @@
               type: "summarize", model, href: `${target.url}#${target.id}`, title,
               viewer: current.viewer, activity, author: loaded.author, dateTime: loaded.dateTime,
               text: loaded.text, truncated: loaded.truncated, tokens,
+              ...(item.state ? { state: item.state } : {}),
+              ...(item.reason ? { reason: item.reason } : {}),
+              ...(item.dateTime ? { notifiedAt: item.dateTime } : {}),
               contextWindow: current.contextWindow || summaryApi.contextWindowForModel(model),
               priority: 200 - Math.abs(score - cutoff)
             }, { signal });
@@ -3044,9 +3247,15 @@
             applySummaryRecord(current, item, fresh);
             saveScanCache(current);
             renderView(current);
-          } catch {
+          } catch (error) {
             // A failed close call never blocks the list; stop the rest so one bad model does not repeat the error.
-            if (!signal.aborted) current.closeCallsFailed = true;
+            if (!signal.aborted) {
+              current.closeCallsFailed = true;
+              const rawMessage = String(error?.message || "");
+              if (/rate-limit|HTTP 429|too many requests/i.test(rawMessage)) {
+                current.summaryCooldownUntil = Date.now() + 120000;
+              }
+            }
           }
         } });
     }
@@ -3057,8 +3266,8 @@
     if (current.summaryQueue.length) scheduleSummaries(current);
   }
 
-  async function loadPage(current, url, signal) {
-    if (current.useDocument && url === INBOX) {
+  async function loadPage(current, url, signal, options = {}) {
+    if (current.useDocument && url === INBOX && !options.skipDocument) {
       current.useDocument = false;
       return dom.readPage(document, url);
     }
@@ -3079,7 +3288,18 @@
     }
     const html = await response.text();
     signal.throwIfAborted();
-    return dom.readPage(new DOMParser().parseFromString(html, "text/html"), url);
+    const page = dom.readPage(new DOMParser().parseFromString(html, "text/html"), url);
+    const query = new URL(url).searchParams.get("query") || "";
+    const appAuthor = current.priorityApps.find((slug) => query.split(/\s+/).includes(`author:app/${slug}`));
+    if (!appAuthor) return page;
+    return {
+      ...page,
+      appAuthor,
+      rowCount: 0,
+      unidentified: 0,
+      next: page.next && appAuthorUrl(page.next, appAuthor),
+      additionalPages: page.additionalPages.map((link) => appAuthorUrl(link, appAuthor))
+    };
   }
 
   // Saved items with no inbox notification still appear in Subscriptions. Each
@@ -3141,7 +3361,7 @@
     if (!current.quietCache) {
       let stored = null;
       try {
-        if (cacheKey && !current.fresh && chrome.storage.session) stored = (await chrome.storage.session.get(cacheKey))[cacheKey];
+        if (cacheKey && !current.fresh) stored = (await chrome.storage.local.get(cacheKey))[cacheKey];
       } catch {
         stored = null;
       }
@@ -3187,13 +3407,25 @@
         if (latest && !current.items.has(saved.key) && !current.quiet.has(saved.key)) current.quiet.set(saved.key, quietItem(latest, null));
       }
       current.quietRunning = false;
-      if (cacheKey && chrome.storage.session) chrome.storage.session.set({ [cacheKey]: current.quietCache }).catch(() => {});
+      if (cacheKey) chrome.storage.local.set({ [cacheKey]: current.quietCache }).catch(() => {});
       if (view === current) renderView(current);
     }
   }
 
+  function priorityAppsForMode(mode) {
+    return mode === "priority" || mode === "today" ? priorityRules.highestPriorityApps : [];
+  }
+
+  function appAuthorUrl(link, slug) {
+    const url = new URL(link);
+    const terms = (url.searchParams.get("query") || "").split(/\s+/).filter((term) => term && !term.startsWith("author:"));
+    url.searchParams.set("query", [...terms, `author:app/${slug}`].join(" "));
+    return url.href;
+  }
+
   function scanCacheKey(current) {
-    return current.viewer ? `${SCAN_CACHE_PREFIX}${current.viewer}` : "";
+    const apps = current.priorityApps?.join(",");
+    return current.viewer ? `${SCAN_CACHE_PREFIX}${current.viewer}${apps ? `:apps:${apps}` : ""}` : "";
   }
 
   function mergeItem(items, item, replace = false) {
@@ -3209,10 +3441,15 @@
   }
 
   async function loadScanCache(current, fresh) {
+    const appPages = current.priorityApps.map((slug) => appAuthorUrl(INBOX, slug));
+    if (appPages.length) {
+      current.state.next = appPages[0];
+      current.state.pending = [...appPages.slice(1), INBOX];
+    }
     let cached = null;
     const key = scanCacheKey(current);
     try {
-      if (key && chrome.storage.session) cached = (await chrome.storage.session.get(key))[key];
+      if (key) cached = (await chrome.storage.local.get(key))[key];
     } catch {
       cached = null;
     }
@@ -3221,6 +3458,8 @@
     if (cached && Array.isArray(cached.items) && Number.isFinite(cached.checkedAt) && cached.items.every(validCachedItem)) {
       for (const item of cached.items) current.items.set(item.key, item);
       current.checkedAt = cached.checkedAt;
+      // Keep every view's saved snapshot so saving one view never wipes another's.
+      current.snapshots = cached.snapshots && typeof cached.snapshots === "object" ? { ...cached.snapshots } : {};
       if (!fresh && isFreshScanCache(current, cached.checkedAt)) {
         Object.assign(current.state, {
           next: null, pending: [], complete: true,
@@ -3229,6 +3468,9 @@
         current.fromCache = true;
         if (cached.authors && typeof cached.authors === "object") {
           current.authors = new Map(Object.entries(cached.authors));
+        }
+        if (cached.appAuthors && typeof cached.appAuthors === "object") {
+          current.appAuthors = new Map(Object.entries(cached.appAuthors));
         }
         if (cached.responses && typeof cached.responses === "object") {
           current.responses = new Map(Object.entries(cached.responses));
@@ -3239,13 +3481,25 @@
         if (cached.contentSignals && typeof cached.contentSignals === "object") {
           current.contentSignals = new Map(Object.entries(cached.contentSignals));
         }
+        if (cached.commentTimes && typeof cached.commentTimes === "object") {
+          current.commentTimes = new Map(Object.entries(cached.commentTimes));
+        }
+        if (Number.isFinite(cached.deltaCheckedAt) && cached.deltaCheckedAt > 0) {
+          current.deltaCheckedAt = cached.deltaCheckedAt;
+        }
+        if (Array.isArray(cached.deltaKeys)) {
+          current.deltaKeys = new Set(cached.deltaKeys.filter((itemKey) => typeof itemKey === "string" && current.items.has(itemKey)));
+        }
         if (typeof cached.kevDone === "boolean") {
           current.kevDone = cached.kevDone;
         }
-        if (Array.isArray(cached.priorityOrder) && cached.prioritySnapshot && typeof cached.prioritySnapshot === "object") {
-          current.priorityOrder = cached.priorityOrder.filter((itemKey) => current.items.has(itemKey));
-          current.prioritySnapshot = new Map(Object.entries(cached.prioritySnapshot));
-          current.snapshotAt = Number.isFinite(cached.snapshotAt) && cached.snapshotAt > 0 ? cached.snapshotAt : cached.checkedAt;
+        // The full scan is shared across views, but each view keeps its own
+        // locked snapshot so one view's pinned order never overwrites another's.
+        const snapshot = cached.snapshots && typeof cached.snapshots === "object" ? cached.snapshots[current.mode] : null;
+        if (Array.isArray(snapshot?.order) && snapshot.snapshot && typeof snapshot.snapshot === "object") {
+          current.priorityOrder = snapshot.order.filter((itemKey) => current.items.has(itemKey));
+          current.prioritySnapshot = new Map(Object.entries(snapshot.snapshot));
+          current.snapshotAt = Number.isFinite(snapshot.snapshotAt) && snapshot.snapshotAt > 0 ? snapshot.snapshotAt : cached.checkedAt;
         }
         if (current.useDocument) {
           current.useDocument = false;
@@ -3274,12 +3528,22 @@
 
   function saveScanCache(current) {
     const key = scanCacheKey(current);
-    if (!key || !chrome.storage.session) return;
-    if (current.state.complete && !current.priorityOrder?.length) {
-      lockPrioritySnapshot(current);
+    if (!key) return;
+    const snapshots = current.snapshots && typeof current.snapshots === "object" ? current.snapshots : {};
+    // Only Priority and Today lock and persist a snapshot; Subscriptions never does.
+    if (current.mode === "priority" || current.mode === "today") {
+      if (current.state.complete && !current.priorityOrder?.length) {
+        lockPrioritySnapshot(current);
+      }
+      snapshots[current.mode] = {
+        order: current.priorityOrder || null,
+        snapshot: current.prioritySnapshot ? Object.fromEntries(current.prioritySnapshot) : null,
+        snapshotAt: current.snapshotAt || 0
+      };
+      current.snapshots = snapshots;
     }
     const { pages, rowCount, unidentified } = current.state;
-    chrome.storage.session.set({
+    chrome.storage.local.set({
       [key]: {
         checkedAt: current.checkedAt,
         items: [...current.items.values()],
@@ -3287,13 +3551,15 @@
         rowCount,
         unidentified,
         authors: current.authors ? Object.fromEntries(current.authors) : {},
+        appAuthors: Object.fromEntries([...current.appAuthors].filter(([key]) => current.items.has(key))),
         responses: current.responses ? Object.fromEntries(current.responses) : {},
         kevScores: current.kevScores ? Object.fromEntries(current.kevScores) : {},
         contentSignals: current.contentSignals ? Object.fromEntries(current.contentSignals) : {},
+        commentTimes: current.commentTimes ? Object.fromEntries(current.commentTimes) : {},
         kevDone: Boolean(current.kevDone),
-        snapshotAt: current.snapshotAt || 0,
-        priorityOrder: current.priorityOrder || null,
-        prioritySnapshot: current.prioritySnapshot ? Object.fromEntries(current.prioritySnapshot) : null
+        deltaCheckedAt: Number.isFinite(current.deltaCheckedAt) ? current.deltaCheckedAt : 0,
+        deltaKeys: current.deltaKeys ? [...current.deltaKeys] : [],
+        snapshots
       }
     }).catch(() => {});
   }
@@ -3312,6 +3578,11 @@
       onPage: (page) => {
         if (view !== current) return;
         for (const item of page.items) {
+          if (page.appAuthor) {
+            // Use the author filter for attribution only; the inbox scan supplies the actual rows.
+            if (item.type === "issue") current.appAuthors.set(item.key, page.appAuthor);
+            continue;
+          }
           noteDetails(item);
           mergeItem(current.scanned, item);
           current.items.set(item.key, current.scanned.get(item.key));
@@ -3320,6 +3591,9 @@
           current.items = new Map(current.scanned);
           current.checkedAt = Date.now();
           current.fromCache = false;
+          current.deltaKeys.clear();
+          current.deltaCheckedAt = current.checkedAt;
+          current.deltaFailedAt = 0;
           saveScanCache(current);
         }
         renderView(current);
@@ -3353,7 +3627,10 @@
       void loadReviews(view);
       view.fresh = fresh;
       if (fresh) view.useDocument = false;
-      void loadScanCache(view, fresh);
+    }
+    if (ready && !view.priorityApps) {
+      view.priorityApps = priorityAppsForMode(view.mode);
+      void loadScanCache(view, view.fresh);
     }
     hideNative(root);
     const canScan = view.mode === "priority" || view.mode === "today" || subscriptions.size > 0;
@@ -3375,6 +3652,7 @@
       view = null;
       previous.controller?.abort();
       previous.briefingRequest?.abort();
+      previous.deltaController?.abort();
       previous.previewController.abort();
       previous.listeners.abort();
       previous.summaryQueue.length = 0;

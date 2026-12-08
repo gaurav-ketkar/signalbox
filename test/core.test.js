@@ -169,6 +169,29 @@ test("scores Priority notifications from ask signal, organizational hierarchy, r
   assert.equal(core.classifySweep({ reason: "participating", unread: true }, { now, rules, summaryResponse: "needs_response" }).sweepable, false);
 });
 
+test("highest-priority app rules preserve local defaults unless explicitly overridden", () => {
+  const local = core.validatePriorityRules({ highestPriorityApps: [" Example-App ", "example-app"] });
+  const saved = core.validatePriorityRules({ coreRepos: ["acme/console"] });
+  assert.deepEqual(core.resolvePriorityRules(saved, local), { ...saved, highestPriorityApps: ["example-app"] });
+  assert.deepEqual(core.resolvePriorityRules({ ...saved, highestPriorityApps: [] }, local).highestPriorityApps, []);
+  assert.throws(() => core.validatePriorityRules({ highestPriorityApps: ["app/example-app is:unread"] }), /GitHub App slugs/);
+});
+
+test("issues opened by highest-priority apps stay P1 even when stale or summarized as FYI", () => {
+  const item = { type: "issue", reason: "team-mention", dateTime: "2026-09-01T00:00:00Z" };
+  const options = {
+    now: Date.parse("2026-10-16T00:00:00Z"),
+    rules: core.validatePriorityRules({ highestPriorityApps: ["example-app"] }),
+    summaryResponse: "fyi"
+  };
+  const fromApp = { ...options, appAuthor: "example-app" };
+  const { score, tier, qualifies } = core.scorePriority(item, fromApp);
+  assert.deepEqual({ score, tier, qualifies }, { score: 100, tier: "P1", qualifies: true });
+  assert.equal(core.classifySweep(item, fromApp).sweepable, false);
+  assert.equal(core.scorePriority(item, { ...options, author: "example-app[bot]" }).qualifies, false);
+  assert.equal(core.scorePriority({ ...item, type: "pull" }, fromApp).qualifies, false);
+});
+
 test("comment previews preserve exact identity but never request notification tracking URLs", () => {
   const target = core.commentTarget("https://github.com/Acme/Console/pull/42/files?notification_referrer_id=secret#issuecomment-123");
   assert.deepEqual(target, { id: "issuecomment-123", url: "https://github.com/acme/console/pull/42", key: "acme/console#42" });
@@ -230,4 +253,78 @@ test("summary signals move priority: blockers and quoted deadlines raise it, res
   assert.equal(core.classifySweep(sweep, { now }).sweepable, true);
   assert.equal(core.classifySweep(sweep, { now, contentSignals: { blocker: true } }).sweepable, false,
     "blocked threads are not swept as noise");
+});
+
+test("a stale mention comment followed by a bare closure yields a deterministic FYI summary", () => {
+  const now = Date.parse("2026-12-01T00:00:00Z");
+  const item = {
+    key: "github/rev-eng#5584", type: "issue", state: "closed", reason: "mention",
+    dateTime: "2026-12-01T00:00:00Z", title: "Something broke", unread: true
+  };
+  const loaded = {
+    state: "closed",
+    commentAt: "2026-10-10T00:00:00Z",
+    timelineEvent: { event: "closed", actor: "octocat", dateTime: "2026-11-29T00:00:00Z", stateReason: "not_planned" }
+  };
+  const result = core.stateOnlyClosureSummary(item, loaded);
+  assert.ok(result, "a bare closure with no newer comment short-circuits the AI");
+  assert.equal(result.response, "fyi");
+  assert.equal(result.deterministic, true);
+  assert.equal(result.action, "");
+  assert.match(result.summary, /@octocat closed this issue as not planned/);
+
+  // A comment newer than the closure is a real ask and must still go to the AI.
+  const fresh = core.stateOnlyClosureSummary(item, {
+    ...loaded, commentAt: "2026-11-30T00:00:00Z"
+  });
+  assert.equal(fresh, null, "a fresh comment is not a state-only closure");
+
+  // Open items never short-circuit.
+  assert.equal(core.stateOnlyClosureSummary(item, { ...loaded, state: "open" }), null);
+  // No timeline event means nothing to short-circuit on.
+  assert.equal(core.stateOnlyClosureSummary(item, { ...loaded, timelineEvent: null }), null);
+  // A merged pull request uses merged wording.
+  const pull = core.stateOnlyClosureSummary(
+    { key: "a/b#1", type: "pull", state: "merged" },
+    { state: "merged", timelineEvent: { event: "merged", actor: "rev", dateTime: "2026-11-29T00:00:00Z", stateReason: "" } }
+  );
+  assert.match(pull.summary, /@rev merged this pull request/);
+});
+
+test("a stale pre-close comment cannot bypass the closed-item penalty even when the model says needs_response", () => {
+  const now = Date.parse("2026-12-01T00:00:00Z");
+  const closed = {
+    key: "github/rev-eng#5584", state: "closed", reason: "mention", unread: true,
+    repository: "github/rev-eng"
+  };
+  const base = core.scorePriority(closed, { now, summaryResponse: "fyi" });
+  const needsYou = core.scorePriority(closed, { now, summaryResponse: "needs_response" });
+  // askScore 45 + recency 8 = 53, then the unconditional closed ×0.45 penalty = 24.
+  assert.equal(needsYou.score, 24, "the closed penalty applies even to needs_response");
+  assert.match(needsYou.breakdown, /closed ×0.45/);
+  assert.ok(base.score < needsYou.score);
+
+  // An actual comment timestamp drives recency, not the closure timestamp.
+  const staleComment = core.scorePriority(closed, {
+    now, commentAt: "2026-10-01T00:00:00Z", summaryResponse: "fyi"
+  });
+  const freshComment = core.scorePriority(closed, {
+    now, commentAt: "2026-11-30T23:00:00Z", summaryResponse: "fyi"
+  });
+  assert.ok(freshComment.recencyScore > staleComment.recencyScore,
+    "a recent comment scores higher recency than a stale one");
+
+  // A stale direct ask on a closed item keeps the penalty even when triage
+  // reports a high-confidence directAsk; the closure is the newest signal.
+  const staleAsk = core.scorePriority(closed, {
+    now, commentAt: "2026-10-10T00:00:00Z", kev: { directAsk: 0.9 }
+  });
+  assert.match(staleAsk.breakdown, /closed ×0.45/,
+    "a 52-day-old direct ask on a closed issue cannot bypass the penalty");
+  // A fresh high-confidence direct ask on an open item is exempt-free baseline:
+  // the penalty is closed-only, so an open stale ask behaves as before.
+  const openStale = core.scorePriority({ ...closed, state: "open" }, {
+    now, commentAt: "2026-10-10T00:00:00Z", kev: { directAsk: 0.9 }
+  });
+  assert.ok(!/closed ×0.45/.test(openStale.breakdown));
 });

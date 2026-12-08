@@ -108,6 +108,8 @@
     byId("no-results").hidden = !loaded || items.length === 0 || matches.length > 0;
     byId("search").hidden = items.length === 0;
     byId("export").disabled = !loaded || items.length === 0;
+    const exportJson = byId("export-json");
+    if (exportJson) exportJson.disabled = !loaded || items.length === 0;
     byId("add-button").disabled = !loaded;
     const untitled = items.filter((item) => TITLE_TYPES.has(item.type) && !item.title && !item.checkedAt).length;
     byId("details-hint").hidden = !loaded || untitled === 0;
@@ -369,7 +371,7 @@
     const briefingProvider = byId("briefing-server")?.value || "";
     const briefingOverride = byId("briefing-override-controls");
     if (briefingOverride) {
-      briefingOverride.hidden = !briefingProvider;
+      briefingOverride.hidden = !byId("briefing-override-toggle")?.checked;
       const briefingCloud = summary.isCloudProvider ? summary.isCloudProvider(briefingProvider) : false;
       const briefingKeyGroup = byId("briefing-api-key-group");
       if (briefingKeyGroup) {
@@ -401,22 +403,33 @@
     }
   }
 
+  function modelDisplayName(id) {
+    if (typeof id !== "string") return "";
+    const colon = id.indexOf(":");
+    if (colon > 0 && summary.ALL_PROVIDERS?.includes(id.slice(0, colon))) return id.slice(colon + 1) || id;
+    return id;
+  }
+
   function summaryControls() {
     updateProviderInputs();
     byId("connect-models").disabled = summaryBusy || !summaryLoaded;
     byId("summary-model").disabled = summaryBusy || !summaryLoaded || (!modelList && !summarySettings.model);
     byId("summary-server").disabled = summaryBusy || !summaryLoaded;
-    const manualOnly = Boolean(byId("summary-manual-only")?.checked);
-    byId("summary-automatic").disabled = summaryBusy || !summaryLoaded || manualOnly;
-    if (manualOnly) byId("summary-automatic").checked = false;
-    if (byId("summary-manual-only")) byId("summary-manual-only").disabled = summaryBusy || !summaryLoaded;
+    const radiosDisabled = summaryBusy || !summaryLoaded;
+    if (byId("summary-automatic")) byId("summary-automatic").disabled = radiosDisabled;
+    if (byId("summary-ondemand")) byId("summary-ondemand").disabled = radiosDisabled;
+    if (byId("summary-manual-only")) byId("summary-manual-only").disabled = radiosDisabled;
+    if (byId("summary-thinking")) byId("summary-thinking").disabled = radiosDisabled;
+    if (byId("briefing-override-toggle")) byId("briefing-override-toggle").disabled = radiosDisabled;
     if (byId("briefing-server")) byId("briefing-server").disabled = summaryBusy || !summaryLoaded;
     if (byId("connect-briefing-models")) byId("connect-briefing-models").disabled = summaryBusy || !summaryLoaded;
     if (byId("briefing-model")) {
       byId("briefing-model").disabled = summaryBusy || !summaryLoaded ||
         (!briefingModelList && !summarySettings.briefingModel);
     }
-    const briefingNeedModel = Boolean(byId("briefing-server")?.value && !byId("briefing-model")?.value);
+    const overrideOn = Boolean(byId("briefing-override-toggle")?.checked);
+    const briefingNeedModel = overrideOn &&
+      Boolean(byId("briefing-server")?.value && !byId("briefing-model")?.value);
     byId("save-summary-settings").disabled = summaryBusy || !summaryLoaded || !byId("summary-model").value || briefingNeedModel;
     byId("disable-summaries").hidden = !summarySettings.model && summaryLoaded;
     byId("disable-summaries").textContent = summaryLoaded ? "Turn off summaries" : "Reset AI settings";
@@ -428,9 +441,9 @@
   function modelOptions(selected) {
     const select = byId("summary-model");
     select.replaceChildren(new Option(modelList ? "Choose an available model" : "Connect to list installed models", ""));
-    for (const model of modelList || []) select.add(new Option(model.id, model.id));
+    for (const model of modelList || []) select.add(new Option(modelDisplayName(model.id), model.id));
     if (selected && !modelList?.some((model) => model.id === selected)) {
-      select.add(new Option(modelList ? `${selected} (not currently available)` : selected, selected));
+      select.add(new Option(modelList ? `${modelDisplayName(selected)} (not currently available)` : selected, selected));
     }
     select.value = selected;
     summaryControls();
@@ -440,9 +453,9 @@
     const select = byId("briefing-model");
     if (!select) return;
     select.replaceChildren(new Option(briefingModelList ? "Choose a Today briefing model" : "Connect to list available models", ""));
-    for (const model of briefingModelList || []) select.add(new Option(model.id, model.id));
+    for (const model of briefingModelList || []) select.add(new Option(modelDisplayName(model.id), model.id));
     if (selected && !briefingModelList?.some((model) => model.id === selected)) {
-      select.add(new Option(briefingModelList ? `${selected} (not currently available)` : selected, selected));
+      select.add(new Option(briefingModelList ? `${modelDisplayName(selected)} (not currently available)` : selected, selected));
     }
     select.value = selected;
     summaryControls();
@@ -471,12 +484,94 @@
     renderBriefingInstructionsState();
   }
 
-  function openBriefingStyleFromHash() {
-    const details = byId("briefing-style");
-    if (!details || location.hash !== "#briefing-style") return;
-    details.open = true;
-    details.scrollIntoView({ block: "start" });
+  const PANES = ["subscriptions", "ai", "priority", "data"];
+  const HASH_PANES = {
+    "": "subscriptions",
+    "#subscriptions": "subscriptions",
+    "#subscriptions-heading": "subscriptions",
+    "#saved-heading": "subscriptions",
+    "#current-page": "subscriptions",
+    "#ai": "ai",
+    "#summaries": "ai",
+    "#summaries-heading": "ai",
+    "#briefing-style": "ai",
+    "#briefing-heading": "ai",
+    "#priority": "priority",
+    "#priority-rules": "priority",
+    "#priority-rules-heading": "priority",
+    "#data": "data",
+    "#data-heading": "data"
+  };
+
+  function applyRoute() {
+    const pane = popup ? "subscriptions" : (HASH_PANES[location.hash.toLowerCase()] || "subscriptions");
+    for (const name of PANES) {
+      const section = byId(`pane-${name}`);
+      if (section) section.hidden = name !== pane;
+    }
+    for (const link of document.querySelectorAll(".rail-link")) {
+      const active = link.dataset.pane === pane;
+      link.classList.toggle("is-active", active);
+      if (active) link.setAttribute("aria-current", "page");
+      else link.removeAttribute("aria-current");
+    }
+    if (pane === "ai" && location.hash.toLowerCase() === "#briefing-style") {
+      const details = byId("briefing-style");
+      if (details) {
+        details.open = true;
+        details.scrollIntoView({ block: "start" });
+      }
+    }
   }
+
+  function setProviderStatus(state, text) {
+    const dot = byId("provider-status-dot");
+    if (dot) dot.dataset.state = state;
+    const label = byId("provider-status-text");
+    if (label) label.textContent = text;
+    const refresh = byId("refresh-provider-status");
+    if (refresh) refresh.disabled = summaryBusy || !summaryLoaded || state === "checking";
+  }
+
+  function renderProviderStatus() {
+    if (!summaryLoaded) {
+      setProviderStatus("checking", "Checking provider...");
+      return;
+    }
+    if (!summarySettings.model) {
+      setProviderStatus("off", "Not connected — choose a provider and connect.");
+      return;
+    }
+    const provider = summary.providerForModel(summarySettings.model);
+    setProviderStatus("configured",
+      `Configured — ${summary.serverLabelForProvider(provider)} · ${modelDisplayName(summarySettings.model)}`);
+  }
+
+  byId("refresh-provider-status")?.addEventListener("click", async () => {
+    if (!summarySettings.model) {
+      renderProviderStatus();
+      return;
+    }
+    const provider = summary.providerForModel(summarySettings.model);
+    const isCloud = summary.isCloudProvider ? summary.isCloudProvider(provider) : false;
+    setProviderStatus("checking", "Testing connection...");
+    try {
+      await ensureProviderPermission(provider);
+      const apiKey = isCloud ? (providerCredentials[provider] || "").trim() : "";
+      const models = await summaryClient.request(
+        isCloud ? { type: "models", provider, apiKey } : { type: "models", provider },
+        { signal: summaryController.signal }
+      );
+      const known = Array.isArray(models) && models.some((model) => model.id === summarySettings.model);
+      setProviderStatus("connected", known ?
+        `Connected — ${summary.serverLabelForProvider(provider)} · ${modelDisplayName(summarySettings.model)}` :
+        `Reachable, but ${modelDisplayName(summarySettings.model)} is not in its model list.`);
+    } catch (error) {
+      if (!summaryController.signal.aborted) {
+        setProviderStatus("error", `Error — ${core.cleanText(error.message, 200)}`);
+      }
+    }
+  });
 
   async function loadSummarySettings() {
     const version = ++summaryLoadVersion;
@@ -492,8 +587,15 @@
       if (!summaryDirty) {
         if (saved.model) byId("summary-server").value = summary.providerForModel(saved.model);
         modelOptions(saved.model);
-        byId("summary-automatic").checked = Boolean(saved.automatic && !saved.manualOnly);
-        if (byId("summary-manual-only")) byId("summary-manual-only").checked = Boolean(saved.manualOnly);
+        if (saved.manualOnly) byId("summary-manual-only").checked = true;
+        else if (saved.automatic) byId("summary-automatic").checked = true;
+        else byId("summary-ondemand").checked = true;
+        if (byId("summary-thinking")) {
+          byId("summary-thinking").value = summary.THINKING_MODES?.includes(saved.thinkingMode) ? saved.thinkingMode : "off";
+        }
+        if (byId("briefing-override-toggle")) {
+          byId("briefing-override-toggle").checked = Boolean(saved.briefingModel);
+        }
         if (byId("briefing-server")) {
           byId("briefing-server").value = saved.briefingModel ? summary.providerForModel(saved.briefingModel) : "";
           briefingModelOptions(saved.briefingModel || "");
@@ -501,6 +603,7 @@
         setBriefingInstructions(saved.briefingInstructions);
       }
       summaryControls();
+      renderProviderStatus();
     } catch (error) {
       if (version !== summaryLoadVersion) return;
       summaryLoaded = false;
@@ -519,6 +622,18 @@
     byId("briefing-api-key").dataset.edited = "true";
     summaryDirty = true;
     clearSummaryError();
+  });
+
+  byId("briefing-override-toggle")?.addEventListener("change", () => {
+    if (!byId("briefing-override-toggle").checked) {
+      if (byId("briefing-server")) byId("briefing-server").value = "";
+      briefingModelList = null;
+      briefingModelOptions("");
+    }
+    summaryDirty = true;
+    clearSummaryError();
+    updateProviderInputs();
+    summaryControls();
   });
 
   byId("connect-models").addEventListener("click", async () => {
@@ -601,8 +716,8 @@
     modelOptions("");
     clearSummaryError();
     const isCloud = summary.isCloudProvider ? summary.isCloudProvider(byId("summary-server").value) : false;
-    if (isCloud && byId("summary-automatic")) {
-      byId("summary-automatic").checked = false;
+    if (isCloud && byId("summary-automatic")?.checked && byId("summary-ondemand")) {
+      byId("summary-ondemand").checked = true;
     }
     byId("summary-status").textContent = isCloud ?
       "Enter your token and connect to list models on the selected cloud provider." :
@@ -650,8 +765,10 @@
         if (!key) throw new Error(`Enter an API token for ${summary.serverLabelForProvider(provider)} before saving.`);
         providerCredentials = await store.saveProviderCredential(provider, key);
       }
-      const briefingProvider = byId("briefing-server")?.value || "";
-      const briefingModel = briefingProvider ? (byId("briefing-model")?.value || "") : "";
+      const overrideOn = Boolean(byId("briefing-override-toggle")?.checked);
+      const briefingProvider = overrideOn ? (byId("briefing-server")?.value || "") : "";
+      const briefingModel = overrideOn ? (byId("briefing-model")?.value || "") : "";
+      const thinking = byId("summary-thinking")?.value || "off";
       if (briefingProvider && (!briefingModel || (briefingModelList && !briefingModelList.some((entry) => entry.id === briefingModel)))) {
         throw new Error("Connect your Today briefing provider and choose a model, or select 'Same as row summaries model'.");
       }
@@ -668,6 +785,7 @@
         automatic: manualOnly ? false : byId("summary-automatic").checked,
         ...(briefingModel ? { briefingModel } : {}),
         ...(manualOnly ? { manualOnly: true } : {}),
+        ...(thinking !== "off" ? { thinkingMode: thinking } : {}),
         briefingInstructions: briefingInstructionsValue()
       });
       setBriefingInstructions(summarySettings.briefingInstructions);
@@ -675,7 +793,7 @@
       byId("summary-status").textContent = summarySettings.automatic ?
         "Saved. Linked comments will be summarized when you open a notifications view." :
         summarySettings.manualOnly ?
-        "Saved. Manual row clicks only is on (bulk Summarize comments is disabled)." :
+        "Saved. Per-row only is on (bulk Summarize comments is disabled)." :
         "Saved. Use Summarize comments in any notifications filter view.";
     } catch (error) {
       summaryError(error);
@@ -696,7 +814,10 @@
       if (byId("briefing-server")) byId("briefing-server").value = "";
       briefingModelOptions("");
       byId("summary-automatic").checked = false;
+      if (byId("summary-ondemand")) byId("summary-ondemand").checked = true;
       if (byId("summary-manual-only")) byId("summary-manual-only").checked = false;
+      if (byId("summary-thinking")) byId("summary-thinking").value = "off";
+      if (byId("briefing-override-toggle")) byId("briefing-override-toggle").checked = false;
       setBriefingInstructions("");
       byId("summary-status").textContent = "Summaries are off. Your subscriptions are unchanged.";
     } catch (error) {
@@ -717,25 +838,206 @@
     const counts = await store.localDataCounts();
     byId("local-data-counts").textContent =
       `${counts.summaries} saved summaries / ${counts.reviews} caught-up markers.`;
+    const statSubscriptions = byId("stat-subscriptions");
+    if (statSubscriptions) statSubscriptions.textContent = String(items.length);
+    const statSummaries = byId("stat-summaries");
+    if (statSummaries) statSummaries.textContent = String(counts.summaries);
+    const statScan = byId("stat-scan");
+    if (statScan) {
+      try {
+        const all = await chrome.storage.local.get(null);
+        let latest = 0;
+        for (const [key, value] of Object.entries(all)) {
+          if (!key.startsWith(storeApi.SCAN_CACHE_PREFIX) || !value || typeof value !== "object") continue;
+          if (typeof value.checkedAt === "number" && value.checkedAt > latest) latest = value.checkedAt;
+        }
+        if (!latest) {
+          statScan.textContent = "Never";
+          statScan.title = "No inbox scan is cached yet. Open a notifications view to run the first scan.";
+        } else {
+          const ageMs = Date.now() - latest;
+          const mins = Math.floor(ageMs / 60000);
+          statScan.textContent = mins < 1 ? "Just now" :
+            mins < 60 ? `${mins} min ago` :
+            mins < 60 * 24 ? `${Math.floor(mins / 60)} hr ago` :
+            new Date(latest).toLocaleDateString();
+          statScan.title = new Date(latest).toLocaleString();
+        }
+      } catch {
+        statScan.textContent = "—";
+        statScan.title = "";
+      }
+    }
   }
 
+  byId("export-json")?.addEventListener("click", () => {
+    const blob = new Blob([JSON.stringify(items.map((item) => item.url), null, 2) + "\n"], { type: "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = "github-subscriptions.json";
+    anchor.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    byId("status").textContent = "Exported subscriptions as JSON.";
+  });
+
+  byId("import-links")?.addEventListener("click", () => {
+    byId("import-file")?.click();
+  });
+
+  byId("import-file")?.addEventListener("change", async () => {
+    const file = byId("import-file").files?.[0];
+    byId("import-file").value = "";
+    if (!file) return;
+    clearError();
+    if (!loaded) {
+      showError(new Error("Your saved list is not available. Refresh the extension before importing."));
+      return;
+    }
+    try {
+      const text = await file.text();
+      const trimmed = text.trim();
+      let input = trimmed;
+      if (trimmed.startsWith("[")) {
+        const parsedJson = JSON.parse(trimmed);
+        if (!Array.isArray(parsedJson)) throw new Error("That JSON file is not a list of links.");
+        input = parsedJson.filter((entry) => typeof entry === "string").join("\n");
+      }
+      const parsed = core.parseInput(input);
+      if (!parsed.items.length && !parsed.invalid.length) {
+        showError(new Error("No GitHub links were found in that file."));
+        return;
+      }
+      if (parsed.invalid.length) {
+        showError(new Error(`${parsed.invalid.length} ${parsed.invalid.length === 1 ? "entry was" : "entries were"} skipped: not GitHub item links.`));
+      }
+      const added = await store.add(parsed.items);
+      await load();
+      byId("status").textContent = added ? `Imported ${added} ${added === 1 ? "subscription" : "subscriptions"}.` : "Those items are already on your list.";
+    } catch (error) {
+      showError(error);
+    }
+  });
+
   let priorityRulesDirty = false;
+  let priorityRulesValue = null;
+  const TIER_POINTS = { 1: 30, 2: 22, 3: 15 };
+
+  function pointsToTier(points) {
+    if (points >= 28) return 1;
+    if (points >= 20) return 2;
+    return 3;
+  }
+
+  function normalizePriorityRules(value) {
+    const contacts = value && typeof value.contacts === "object" && value.contacts ? { ...value.contacts } : {};
+    const coreRepos = Array.isArray(value?.coreRepos) ? [...value.coreRepos] : [];
+    const adjacentRepos = Array.isArray(value?.adjacentRepos) ? [...value.adjacentRepos] : [];
+    const highestPriorityApps = Array.isArray(value?.highestPriorityApps) ? [...value.highestPriorityApps] : [];
+    const extra = { ...(value && typeof value === "object" ? value : {}) };
+    delete extra.contacts;
+    delete extra.coreRepos;
+    delete extra.adjacentRepos;
+    delete extra.highestPriorityApps;
+    return { ...extra, contacts, coreRepos, adjacentRepos, highestPriorityApps };
+  }
+
+  function commitPriorityRules() {
+    const field = byId("priority-rules-json");
+    if (field && !priorityRulesDirty && priorityRulesValue) {
+      const hasContent = Object.keys(priorityRulesValue.contacts).length > 0 ||
+        priorityRulesValue.coreRepos.length > 0 || priorityRulesValue.adjacentRepos.length > 0 ||
+        priorityRulesValue.highestPriorityApps.length > 0;
+      field.value = hasContent ? JSON.stringify(priorityRulesValue, null, 2) : "";
+    }
+  }
+
+  function renderRepoRows(list, repos, kind) {
+    if (!list) return;
+    list.replaceChildren();
+    for (const repo of repos || []) {
+      const row = document.createElement("div");
+      row.className = "rule-row";
+      const name = document.createElement("span");
+      name.className = "rule-name";
+      name.textContent = repo;
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "text-button";
+      remove.textContent = "Remove";
+      remove.dataset.repo = repo;
+      remove.dataset.kind = kind;
+      row.append(name, remove);
+      list.append(row);
+    }
+  }
+
+  function renderPriorityRules(rules) {
+    priorityRulesValue = normalizePriorityRules(rules);
+    const peopleList = byId("key-people-list");
+    if (peopleList) {
+      peopleList.replaceChildren();
+      const logins = Object.keys(priorityRulesValue.contacts).sort((a, b) => a.localeCompare(b));
+      for (const login of logins) {
+        const entry = priorityRulesValue.contacts[login] || {};
+        const points = Number.isFinite(entry.points) ? entry.points : 18;
+        const tier = entry.tier >= 1 && entry.tier <= 3 ? entry.tier : pointsToTier(points);
+        const row = document.createElement("div");
+        row.className = "rule-row";
+        const name = document.createElement("span");
+        name.className = "rule-name";
+        name.textContent = login;
+        const select = document.createElement("select");
+        select.setAttribute("aria-label", `Priority tier for ${login}`);
+        for (const [value, label] of [[1, "Tier 1 · Urgent"], [2, "Tier 2 · High"], [3, "Tier 3 · Normal"]]) {
+          select.add(new Option(label, String(value)));
+        }
+        select.value = String(tier);
+        select.dataset.login = login;
+        const remove = document.createElement("button");
+        remove.type = "button";
+        remove.className = "text-button";
+        remove.textContent = "Remove";
+        remove.dataset.login = login;
+        row.append(name, select, remove);
+        peopleList.append(row);
+      }
+    }
+    renderRepoRows(byId("core-repos-list"), priorityRulesValue.coreRepos, "core");
+    renderRepoRows(byId("adjacent-repos-list"), priorityRulesValue.adjacentRepos, "adjacent");
+    const appsList = byId("apps-list");
+    if (appsList) {
+      appsList.replaceChildren();
+      for (const app of priorityRulesValue.highestPriorityApps) {
+        const row = document.createElement("div");
+        row.className = "rule-row";
+        const name = document.createElement("span");
+        name.className = "rule-name";
+        name.textContent = app;
+        const remove = document.createElement("button");
+        remove.type = "button";
+        remove.className = "text-button";
+        remove.textContent = "Remove";
+        remove.dataset.app = app;
+        row.append(name, remove);
+        appsList.append(row);
+      }
+    }
+    commitPriorityRules();
+  }
+
   async function loadPriorityRules() {
     const field = byId("priority-rules-json");
     if (!field || !store.getPriorityRules) return;
     try {
-      const rules = await store.getPriorityRules();
-      const hasRules = Object.keys(rules.contacts || {}).length > 0 ||
-        (rules.coreRepos?.length || 0) > 0 || (rules.adjacentRepos?.length || 0) > 0;
-      let effective = rules;
-      if (!hasRules) {
-        const fallback = await chrome.runtime.sendMessage({ type: "gns:get-local-priority-rules" }).catch(() => null);
-        if (fallback?.ok && fallback.value) effective = fallback.value;
-      }
-      const hasEffective = Object.keys(effective.contacts || {}).length > 0 ||
-        (effective.coreRepos?.length || 0) > 0 || (effective.adjacentRepos?.length || 0) > 0;
+      const [rules, fallback] = await Promise.all([
+        store.getPriorityRules(),
+        chrome.runtime.sendMessage({ type: "gns:get-local-priority-rules" })
+      ]);
+      if (!fallback?.ok) throw new Error(fallback?.error || "Could not load local priority rules.");
+      const effective = core.resolvePriorityRules(rules, fallback.value);
       if (!priorityRulesDirty) {
-        field.value = hasEffective ? JSON.stringify(effective, null, 2) : "";
+        renderPriorityRules(effective);
       }
     } catch (error) {
       byId("priority-rules-error").hidden = false;
@@ -749,6 +1051,121 @@
     byId("priority-rules-status").textContent = "";
   });
 
+  byId("add-contact")?.addEventListener("click", () => {
+    const input = byId("new-contact-username");
+    const login = (input?.value || "").trim().toLowerCase();
+    byId("priority-rules-error").hidden = true;
+    if (!/^[a-z\d](?:[a-z\d-]{0,37}[a-z\d])$/.test(login)) {
+      byId("priority-rules-error").hidden = false;
+      byId("priority-rules-error").textContent = "Enter a valid GitHub username (letters, digits, or single hyphens).";
+      input?.focus();
+      return;
+    }
+    if (!priorityRulesValue) priorityRulesValue = normalizePriorityRules({});
+    if (priorityRulesValue.contacts[login]) {
+      byId("priority-rules-error").hidden = false;
+      byId("priority-rules-error").textContent = `${login} is already on the list.`;
+      return;
+    }
+    const tier = Number(byId("new-contact-tier")?.value || 2);
+    priorityRulesValue.contacts[login] = {
+      points: TIER_POINTS[tier] || 22,
+      tier,
+      role: `Tier ${tier}`
+    };
+    priorityRulesDirty = false;
+    renderPriorityRules(priorityRulesValue);
+    if (input) input.value = "";
+    byId("priority-rules-status").textContent = `Added ${login}. Save priority rules to apply it.`;
+    input?.focus();
+  });
+
+  function addRepoFrom(kind) {
+    const isCore = kind === "core";
+    const input = byId(isCore ? "new-core-repo" : "new-adjacent-repo");
+    const repo = (input?.value || "").trim().toLowerCase();
+    byId("priority-rules-error").hidden = true;
+    if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) {
+      byId("priority-rules-error").hidden = false;
+      byId("priority-rules-error").textContent = "Enter the repository as owner/name.";
+      input?.focus();
+      return;
+    }
+    if (!priorityRulesValue) priorityRulesValue = normalizePriorityRules({});
+    const list = isCore ? priorityRulesValue.coreRepos : priorityRulesValue.adjacentRepos;
+    if (list.includes(repo)) {
+      byId("priority-rules-error").hidden = false;
+      byId("priority-rules-error").textContent = `${repo} is already on the list.`;
+      return;
+    }
+    list.push(repo);
+    priorityRulesDirty = false;
+    renderPriorityRules(priorityRulesValue);
+    if (input) input.value = "";
+    byId("priority-rules-status").textContent = `Added ${repo}. Save priority rules to apply it.`;
+    input?.focus();
+  }
+
+  byId("add-core-repo")?.addEventListener("click", () => addRepoFrom("core"));
+  byId("add-adjacent-repo")?.addEventListener("click", () => addRepoFrom("adjacent"));
+
+  byId("add-app")?.addEventListener("click", () => {
+    const input = byId("new-app-slug");
+    const slug = (input?.value || "").trim().toLowerCase();
+    byId("priority-rules-error").hidden = true;
+    if (!/^[a-z\d](?:[a-z\d-]{0,37}[a-z\d])$/.test(slug)) {
+      byId("priority-rules-error").hidden = false;
+      byId("priority-rules-error").textContent = "Enter a valid GitHub App slug (letters, digits, or single hyphens).";
+      input?.focus();
+      return;
+    }
+    if (!priorityRulesValue) priorityRulesValue = normalizePriorityRules({});
+    if (priorityRulesValue.highestPriorityApps.includes(slug)) {
+      byId("priority-rules-error").hidden = false;
+      byId("priority-rules-error").textContent = `${slug} is already on the list.`;
+      return;
+    }
+    priorityRulesValue.highestPriorityApps.push(slug);
+    priorityRulesDirty = false;
+    renderPriorityRules(priorityRulesValue);
+    if (input) input.value = "";
+    byId("priority-rules-status").textContent = `Added ${slug}. Save priority rules to apply it.`;
+    input?.focus();
+  });
+
+  byId("key-people-list")?.addEventListener("change", (event) => {
+    const select = event.target.closest("select[data-login]");
+    if (!select || !priorityRulesValue) return;
+    const login = select.dataset.login;
+    const entry = priorityRulesValue.contacts[login];
+    if (!entry) return;
+    const tier = Number(select.value);
+    entry.tier = tier;
+    entry.points = TIER_POINTS[tier] || 18;
+    if (typeof entry.role === "string") entry.role = `Tier ${tier}`;
+    priorityRulesDirty = false;
+    renderPriorityRules(priorityRulesValue);
+  });
+
+  for (const listId of ["key-people-list", "core-repos-list", "adjacent-repos-list", "apps-list"]) {
+    byId(listId)?.addEventListener("click", (event) => {
+      const button = event.target.closest("button[data-login], button[data-repo], button[data-app]");
+      if (!button || !priorityRulesValue) return;
+      if (button.dataset.login) {
+        delete priorityRulesValue.contacts[button.dataset.login];
+      } else if (button.dataset.app) {
+        const index = priorityRulesValue.highestPriorityApps.indexOf(button.dataset.app);
+        if (index >= 0) priorityRulesValue.highestPriorityApps.splice(index, 1);
+      } else if (button.dataset.repo) {
+        const list = button.dataset.kind === "core" ? priorityRulesValue.coreRepos : priorityRulesValue.adjacentRepos;
+        const index = list.indexOf(button.dataset.repo);
+        if (index >= 0) list.splice(index, 1);
+      }
+      priorityRulesDirty = false;
+      renderPriorityRules(priorityRulesValue);
+    });
+  }
+
   byId("priority-rules-form")?.addEventListener("submit", async (event) => {
     event.preventDefault();
     byId("priority-rules-error").hidden = true;
@@ -758,9 +1175,12 @@
       const parsed = raw ? JSON.parse(raw) : { contacts: {}, coreRepos: [], adjacentRepos: [] };
       const saved = await store.savePriorityRules(parsed);
       priorityRulesDirty = false;
+      renderPriorityRules(saved);
       const contactCount = Object.keys(saved.contacts).length;
       const repoCount = saved.coreRepos.length + saved.adjacentRepos.length;
-      byId("priority-rules-status").textContent = contactCount || repoCount ?
+      byId("priority-rules-status").textContent = saved.highestPriorityApps !== undefined ?
+        `Saved ${contactCount} priority contacts, ${repoCount} repositories, and ${saved.highestPriorityApps.length} highest-priority apps.` :
+        contactCount || repoCount ?
         `Saved ${contactCount} priority contacts and ${repoCount} repositories.` :
         "Cleared custom priority rules.";
     } catch (error) {
@@ -769,23 +1189,40 @@
     }
   });
 
+  async function runClearLocalData(kind) {
+    byId("local-data-error").hidden = true;
+    byId("local-data-status").textContent = "";
+    try {
+      const result = await chrome.runtime.sendMessage({ type: "gns:clear-local-data", kind });
+      if (!result?.ok) throw new Error(result?.error || "Local data could not be cleared. Reload the extension and retry.");
+      await loadLocalDataCounts();
+      byId("local-data-status").textContent = kind === "summaries" ?
+        "Saved summaries cleared. Running summaries were stopped; request new ones when ready." :
+        "Caught-up state reset. Matching notifications are visible again.";
+    } catch (error) {
+      localDataError(error);
+    }
+  }
+
   for (const [id, kind] of [["clear-summary-cache", "summaries"], ["clear-review-state", "reviews"]]) {
-    byId(id).addEventListener("click", async () => {
-      byId(id).disabled = true;
-      byId("local-data-error").hidden = true;
-      byId("local-data-status").textContent = "";
-      try {
-        const result = await chrome.runtime.sendMessage({ type: "gns:clear-local-data", kind });
-        if (!result?.ok) throw new Error(result?.error || "Local data could not be cleared. Reload the extension and retry.");
-        await loadLocalDataCounts();
-        byId("local-data-status").textContent = kind === "summaries" ?
-          "Saved summaries cleared. Running summaries were stopped; request new ones when ready." :
-          "Caught-up state reset. Matching notifications are visible again.";
-      } catch (error) {
-        localDataError(error);
-      } finally {
-        byId(id).disabled = false;
-      }
+    const trigger = byId(id);
+    const confirmButton = byId(`confirm-${id}`);
+    const cancelButton = byId(`cancel-${id}`);
+    if (!trigger || !confirmButton || !cancelButton) continue;
+    const showConfirm = (on) => {
+      trigger.hidden = on;
+      confirmButton.hidden = !on;
+      cancelButton.hidden = !on;
+      if (on) confirmButton.focus();
+      else trigger.focus();
+    };
+    trigger.addEventListener("click", () => showConfirm(true));
+    cancelButton.addEventListener("click", () => showConfirm(false));
+    confirmButton.addEventListener("click", async () => {
+      confirmButton.disabled = true;
+      await runClearLocalData(kind);
+      confirmButton.disabled = false;
+      showConfirm(false);
     });
   }
 
@@ -801,8 +1238,8 @@
   void loadPriorityRules();
   if (byId("briefing-rules")) byId("briefing-rules").textContent = summary.BRIEFING_RULES;
   setBriefingInstructions("");
-  window.addEventListener("hashchange", openBriefingStyleFromHash);
-  openBriefingStyleFromHash();
+  window.addEventListener("hashchange", applyRoute);
+  applyRoute();
   void loadSummarySettings();
   void readCurrentPage();
   void loadLocalDataCounts().catch(localDataError);

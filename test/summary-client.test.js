@@ -75,6 +75,21 @@ test("surfaces worker errors, unexpected responses, and disconnected extensions"
   await assert.rejects(promise, /Extension context invalidated/);
 });
 
+test("attaches the provider HTTP status to worker errors when present", async () => {
+  const { port, runtime } = connection();
+  const promise = request({ type: "summarize" }, { runtime });
+  port.onMessage.emit({ type: "error", message: "Copilot rejected the token (HTTP 401).", status: 401 });
+  const error = await promise.catch((caught) => caught);
+  assert.match(error.message, /HTTP 401/);
+  assert.equal(error.status, 401, "the status survives so content.js can classify provider-wide failures");
+  // Errors without a status stay plain.
+  const { port: plainPort, runtime: plainRuntime } = connection();
+  const plain = request({ type: "summarize" }, { runtime: plainRuntime });
+  plainPort.onMessage.emit({ type: "error", message: "The model returned nothing." });
+  const plainError = await plain.catch((caught) => caught);
+  assert.equal(plainError.status, undefined);
+});
+
 test("keeps the MV3 worker alive during inference and stops heartbeats on completion", async (t) => {
   t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
   const { port, runtime } = connection();

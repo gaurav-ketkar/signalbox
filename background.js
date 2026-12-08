@@ -96,16 +96,20 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
   else if (message?.type === "gns:open-summary-settings" && senderPage(sender)) {
     const section = message.section === "briefing-style" ? "briefing-style" : "summaries";
     opening = chrome.tabs.create({ url: chrome.runtime.getURL(`manager.html#${section}`) });
-  } else if (message?.type === "gns:get-local-priority-rules" && senderPage(sender)) {
+  } else if (message?.type === "gns:get-local-priority-rules" &&
+      (senderPage(sender) || (sender.tab && sender.url?.startsWith(core.ORIGIN + "/")))) {
     opening = (async () => {
       if (typeof fetch !== "function") return core.DEFAULT_PRIORITY_RULES;
+      let res;
       try {
-        const res = await fetch(chrome.runtime.getURL("priority-config.local.json"));
-        if (res?.ok) return core.validatePriorityRules(await res.json());
-      } catch {
-        // Optional gitignored priority-config.local.json is absent in public checkouts.
+        res = await fetch(chrome.runtime.getURL("priority-config.local.json"));
+      } catch (error) {
+        if (error instanceof TypeError) return core.DEFAULT_PRIORITY_RULES;
+        throw error;
       }
-      return core.DEFAULT_PRIORITY_RULES;
+      if (res.status === 404) return core.DEFAULT_PRIORITY_RULES;
+      if (!res.ok) throw new Error(`Could not read local priority rules (HTTP ${res.status}).`);
+      return core.validatePriorityRules(await res.json());
     })();
   } else if (["gns:set-caught-up", "gns:discard-summary", "gns:clear-local-data"].includes(message?.type)) {
     opening = localAction(message, senderPage(sender), sender.url);
@@ -150,17 +154,22 @@ async function findLocalFallbackModel(signal, preferredModel = "") {
     return preferredModel;
   }
   const providers = summary.LOCAL_PROVIDERS || ["splash", "lmstudio", "ollama", "mlx"];
-  for (const provider of providers) {
-    signal?.throwIfAborted();
+  // Probe local engines in parallel with a short per-probe timeout so an
+  // unreachable port cannot stall the fallback for many seconds.
+  const results = await Promise.all(providers.map(async (provider) => {
     try {
-      const list = await summary.listModels({ signal, provider });
+      const probeSignal = AbortSignal.any([
+        ...(signal ? [signal] : []),
+        AbortSignal.timeout(1800)
+      ]);
+      const list = await summary.listModels({ signal: probeSignal, provider });
       const rec = summary.recommendedModel ? summary.recommendedModel(list) : list?.[0]?.id;
-      if (rec) return rec;
+      return rec || "";
     } catch {
-      // Try next local engine.
+      return "";
     }
-  }
-  return "";
+  }));
+  return results.find(Boolean) || "";
 }
 
 chrome.runtime.onConnect.addListener((port) => {
@@ -266,7 +275,10 @@ chrome.runtime.onConnect.addListener((port) => {
       (message.activity !== undefined && (typeof message.activity !== "string" || message.activity.length > 1600)) ||
       (message.tokens !== undefined && (typeof message.tokens !== "number" || !Number.isFinite(message.tokens) || message.tokens <= 0)) ||
       (message.contextWindow !== undefined && (typeof message.contextWindow !== "number" || !Number.isFinite(message.contextWindow) || message.contextWindow < 1024)) ||
-      (message.priority !== undefined && (typeof message.priority !== "number" || !Number.isFinite(message.priority)))
+      (message.priority !== undefined && (typeof message.priority !== "number" || !Number.isFinite(message.priority))) ||
+      (message.state !== undefined && (typeof message.state !== "string" || message.state.length > 50)) ||
+      (message.reason !== undefined && (typeof message.reason !== "string" || message.reason.length > 100)) ||
+      (message.notifiedAt !== undefined && (typeof message.notifiedAt !== "string" || (message.notifiedAt && !Number.isFinite(Date.parse(message.notifiedAt)))))
     )) {
       send({ type: "error", message: "The comment summary request is invalid or too large. Refresh the inbox and retry." });
       return;
@@ -336,16 +348,21 @@ chrome.runtime.onConnect.addListener((port) => {
               signal: controller.signal,
               apiKey,
               instructions: settings.briefingInstructions || "",
+              thinkingMode: settings.thinkingMode,
               onProgress: (text) => send({ type: "progress", message: text })
             });
           } catch (cloudError) {
-            if (controller.signal.aborted || !summary.isCloudProvider?.(activeProvider)) throw cloudError;
+            // Authentication failures are account-wide; falling back to a local
+            // model would hide the real problem, so surface them directly.
+            if (controller.signal.aborted || !summary.isCloudProvider?.(activeProvider) ||
+                cloudError?.status === 401 || cloudError?.status === 403) throw cloudError;
             const localFallback = await findLocalFallbackModel(controller.signal, settings.model);
             if (!localFallback) throw cloudError;
             send({ type: "progress", message: `Cloud model unavailable; falling back to local ${localFallback}...` });
             const fallbackResult = await summary.summarizeBriefing({ ...message, model: localFallback }, {
               signal: controller.signal,
               instructions: settings.briefingInstructions || "",
+              thinkingMode: settings.thinkingMode,
               onProgress: (text) => send({ type: "progress", message: text })
             });
             value = {
@@ -365,7 +382,10 @@ chrome.runtime.onConnect.addListener((port) => {
           const source = {
             model: settings.model, viewer, href: `${target.url}#${target.id}`,
             title: message.title, author: message.author, text: message.text,
-            truncated: message.truncated, dateTime: message.dateTime || ""
+            truncated: message.truncated, dateTime: message.dateTime || "",
+            ...(message.state ? { state: message.state } : {}),
+            ...(message.reason ? { reason: message.reason } : {}),
+            ...(message.notifiedAt ? { notifiedAt: message.notifiedAt } : {})
           };
           const activity = message.activity || "";
           if (activity && (storeApi.validateActivity(activity, target.key)[2] || "thread") !== target.id) {
@@ -386,15 +406,20 @@ chrome.runtime.onConnect.addListener((port) => {
           } else {
             try {
               result = await summary.summarize(source, {
-                signal: controller.signal, apiKey, onProgress: (text) => send({ type: "progress", message: text })
+                signal: controller.signal, apiKey, thinkingMode: settings.thinkingMode,
+                onProgress: (text) => send({ type: "progress", message: text })
               });
             } catch (cloudError) {
-              if (controller.signal.aborted || !summary.isCloudProvider?.(activeProvider)) throw cloudError;
+              // Authentication failures are account-wide; a local model would
+              // mask the real problem, so surface them directly.
+              if (controller.signal.aborted || !summary.isCloudProvider?.(activeProvider) ||
+                  cloudError?.status === 401 || cloudError?.status === 403) throw cloudError;
               const localFallback = await findLocalFallbackModel(controller.signal);
               if (!localFallback) throw cloudError;
               send({ type: "progress", message: `Cloud model unavailable; falling back to local ${localFallback}...` });
               result = await summary.summarize({ ...source, model: localFallback }, {
-                signal: controller.signal, onProgress: (text) => send({ type: "progress", message: text })
+                signal: controller.signal, thinkingMode: settings.thinkingMode,
+                onProgress: (text) => send({ type: "progress", message: text })
               });
               usedModel = localFallback;
               fallbackWarning = `Cloud model (${settings.model}) was unavailable (${core.cleanText(cloudError.message, 120)}) — summarized locally with ${localFallback}.`;
@@ -436,7 +461,21 @@ chrome.runtime.onConnect.addListener((port) => {
         controller.signal.throwIfAborted();
         send({ type: "result", value });
       } catch (error) {
-        if (!closed) send({ type: "error", message: core.cleanText(error.message, 600) || "The local summary failed. Check Ollama, then retry." });
+        if (!closed) {
+          // Name the provider that actually failed instead of blaming Ollama
+          // for cloud-provider problems.
+          const failedProvider = message?.model && summary.providerForModel ? summary.providerForModel(message.model) : "";
+          const hint = message?.type === "summarize" && summary.isCloudProvider?.(failedProvider) ?
+            `The ${failedProvider} cloud summary failed. Check its API key or connection, then retry.` :
+            "The local summary failed. Check Ollama, then retry.";
+          send({
+            type: "error",
+            message: core.cleanText(error.message, 600) || hint,
+            // Carry the HTTP status so the page can tell provider-wide auth
+            // failures apart from per-row summarization problems.
+            ...(typeof error?.status === "number" ? { status: error.status } : {})
+          });
+        }
       } finally {
         jobs.delete(job);
       }

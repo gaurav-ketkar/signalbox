@@ -57,9 +57,12 @@ Open the extension's **Manage list** page (`manager.html`) and edit **Priority f
     "hubot": { "tier": "Core peer", "role": "Staff Engineer", "points": 12 }
   },
   "coreRepos": ["acme/platform", "acme/console"],
-  "adjacentRepos": ["acme/docs"]
+  "adjacentRepos": ["acme/docs"],
+  "highestPriorityApps": ["example-app"]
 }
 ```
+
+`highestPriorityApps` takes GitHub App slugs (the part after `github.com/apps/`). Issues opened by these apps rank first in Priority and Today, ahead of other P1s. An app's comments on someone else's issue don't count.
 
 ## Documentation & Development
 

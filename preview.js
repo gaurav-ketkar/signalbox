@@ -113,6 +113,102 @@
     return { comments, descriptions };
   }
 
+  const TIMELINE_EVENT_KINDS = new Set(["closed", "merged", "reopened"]);
+
+  function normalizeState(value) {
+    const state = String(value || "").trim().toLowerCase();
+    if (state === "open" || state === "closed" || state === "merged") return state;
+    return "";
+  }
+
+  // Extract the issue/PR state and the latest structured timeline event
+  // (closed/merged/reopened with actor, timestamp, stateReason) from the
+  // page's embedded JSON, falling back to rendered DOM hints.
+  function extractStateInfo(document) {
+    let state = "";
+    let stateReason = "";
+    let timelineEvent = null;
+    let bestTime = NaN;
+    function visit(node) {
+      if (!node || typeof node !== "object") return;
+      if (Array.isArray(node)) {
+        for (const item of node) visit(item);
+        return;
+      }
+      const isIssueOrPr = typeof node.title === "string" &&
+        (typeof node.number === "number" || typeof node.state === "string");
+      if (isIssueOrPr && !state) {
+        const normalized = normalizeState(node.state);
+        if (normalized) {
+          state = normalized;
+          if (typeof node.stateReason === "string") stateReason = node.stateReason;
+        }
+      }
+      const rawEvent = typeof node.event === "string" ? node.event.toLowerCase() : "";
+      const typename = typeof node.__typename === "string" ? node.__typename : "";
+      const eventKind = TIMELINE_EVENT_KINDS.has(rawEvent) ? rawEvent :
+        /(?:Issue|PullRequest)(Closed|Merged|Reopened)Event$/.test(typename) ?
+          typename.endsWith("ReopenedEvent") ? "reopened" : typename.endsWith("MergedEvent") ? "merged" : "closed" : "";
+      if (eventKind) {
+        const rawDate = node.createdAt || node.timestamp || "";
+        const dateTime = typeof rawDate === "string" && Number.isFinite(Date.parse(rawDate)) ? rawDate : "";
+        const time = dateTime ? Date.parse(dateTime) : NaN;
+        // Keep the latest structured event; prefer one that carries its own timestamp.
+        if (!timelineEvent || (Number.isFinite(time) && (!Number.isFinite(bestTime) || time > bestTime))) {
+          timelineEvent = {
+            event: eventKind,
+            actor: core.cleanText(node.actor?.login || node.author?.login || node.user?.login || "", 100),
+            dateTime,
+            stateReason: typeof node.stateReason === "string" ? node.stateReason : ""
+          };
+          bestTime = Number.isFinite(time) ? time : NaN;
+        }
+      }
+      for (const value of Object.values(node)) {
+        if (value && typeof value === "object") visit(value);
+      }
+    }
+    if (typeof document.querySelectorAll === "function") {
+      const scripts = [...document.querySelectorAll("script[data-target='react-app.embeddedData'], script[data-target='react-partial.embeddedData'], script[type='application/json']")];
+      for (const script of scripts) {
+        const content = script.textContent;
+        if (!content || content.length > 5 * 1024 * 1024) continue;
+        try {
+          visit(JSON.parse(content));
+        } catch {
+          // Ignore non-JSON or unrelated script blocks.
+        }
+      }
+    }
+    if ((!state || !timelineEvent?.event) && typeof document.querySelectorAll === "function") {
+      // Light DOM fallback for pages without embedded JSON.
+      if (!state) {
+        const stateNode = [...(document.querySelectorAll(".gh-header-state .State, .State") || [])][0];
+        const normalized = normalizeState(stateNode?.textContent || "");
+        if (normalized) state = normalized;
+      }
+      if (!timelineEvent?.event) {
+        const badge = [...(document.querySelectorAll(".TimelineItem-badge .octicon-issue-closed, .TimelineItem-badge .octicon-git-merge, .TimelineItem-badge .octicon-issue-reopened") || [])].at(-1);
+        if (badge) {
+          const event = badge.matches(".octicon-git-merge") ? "merged" :
+            badge.matches(".octicon-issue-reopened") ? "reopened" : "closed";
+          const timeNode = badge.closest?.(".TimelineItem")?.querySelector?.("relative-time[datetime], time[datetime]");
+          const rawDate = timeNode?.getAttribute?.("datetime") || "";
+          timelineEvent = {
+            event,
+            actor: core.cleanText(badge.closest?.(".TimelineItem")?.querySelector?.("a.author")?.textContent || "", 100),
+            dateTime: Number.isFinite(Date.parse(rawDate)) ? rawDate : "",
+            stateReason: ""
+          };
+        }
+      }
+    }
+    if (timelineEvent?.event && !timelineEvent.stateReason && stateReason) {
+      timelineEvent = { ...timelineEvent, stateReason };
+    }
+    return { state, timelineEvent };
+  }
+
   function formatSlice(text) {
     return {
       text: text.slice(0, LIMIT),
@@ -229,6 +325,7 @@
     if (document.querySelector("form[action='/session'] input[type='password'], #login_field")) {
       throw new Error("GitHub is asking you to sign in. Open the item, sign in, then retry the preview.");
     }
+    const stateInfo = extractStateInfo(document);
     const anchor = target?.id && target.id !== "thread" ? (
       document.getElementById(target.id) ||
       [...document.querySelectorAll("a[name]")].find((node) => node.getAttribute("name") === target.id)
@@ -251,12 +348,14 @@
         return {
           ...formatSlice(text),
           author: core.cleanText(author?.textContent || author?.getAttribute("aria-label"), 100),
-          dateTime: Number.isFinite(Date.parse(dateTime)) ? dateTime : ""
+          dateTime: Number.isFinite(Date.parse(dateTime)) ? dateTime : "",
+          ...stateInfo
         };
       }
     }
     if (!allowFallback) return null;
-    return readFallbackContent(document, target);
+    const fallback = readFallbackContent(document, target);
+    return fallback ? { ...fallback, ...stateInfo } : fallback;
   }
 
   async function load(target, { signal, fetchPage = fetch, parse = (html) => new DOMParser().parseFromString(html, "text/html"), allowFallback = false } = {}) {

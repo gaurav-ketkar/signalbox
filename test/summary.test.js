@@ -216,7 +216,7 @@ test("summary exposes the exact CommonJS and browser-global API without dependen
     "ALL_PROVIDERS", "ANTHROPIC_ORIGIN", "BRIEFING_RULES", "BRIEFING_VERSION", "CLOUD_PROVIDERS", "COPILOT_ORIGIN",
     "CREDENTIALS_STORAGE_KEY", "DEFAULT_BRIEFING_INSTRUCTIONS", "DEFAULT_CONTEXT_WINDOW", "DEFAULT_SETTINGS", "GEMINI_ORIGIN",
     "KEV_ORIGIN", "LM_STUDIO_ORIGIN", "LOCAL_PROVIDERS", "MAX_BRIEFING_INSTRUCTIONS", "MAX_PARALLEL_SUMMARIES", "MLX_ORIGIN",
-    "OPENAI_ORIGIN", "ORIGIN", "PERMISSION_ORIGIN", "SPLASH_ORIGIN", "STORAGE_KEY", "SUMMARY_VERSION",
+    "OPENAI_ORIGIN", "ORIGIN", "PERMISSION_ORIGIN",     "SPLASH_ORIGIN", "STORAGE_KEY", "SUMMARY_VERSION", "THINKING_MODES",
     "contextWindowForModel", "estimateTokens", "isCloudProvider", "listModels", "maxParallelSummaries",
     "originForProvider", "permissionOriginForProvider", "providerForModel", "recommendedModel",
     "serverLabelForProvider", "summarize", "summarizeBriefing", "triageWithKev", "validateResult", "validateSettings"
@@ -348,6 +348,149 @@ test("supports GitHub Copilot, OpenAI, Anthropic, and Gemini cloud providers and
   assert.deepEqual(geminiOut, OUTPUT);
   assert.equal(geminiHttp.calls[0].url, "https://generativelanguage.googleapis.com/v1beta/openai/models");
   assert.equal(geminiHttp.calls[1].url, "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions");
+});
+
+test("thinking mode validates and stays omitted from settings while off", () => {
+  assert.deepEqual(summary.validateSettings({ model: MODEL, automatic: true }), { model: MODEL, automatic: true });
+  assert.deepEqual(summary.validateSettings({ model: MODEL, automatic: true, thinkingMode: "off" }),
+    { model: MODEL, automatic: true });
+  assert.deepEqual(summary.validateSettings({ model: MODEL, automatic: false, thinkingMode: "high" }),
+    { model: MODEL, automatic: false, thinkingMode: "high" });
+  assert.equal(summary.validateSettings({ model: MODEL, automatic: true, thinkingMode: "medium" }).thinkingMode, "medium");
+  for (const invalid of ["extreme", "Off", "", 3, true, {}]) {
+    assert.throws(() => summary.validateSettings({ model: MODEL, automatic: true, thinkingMode: invalid }),
+      /thinking mode setting must be off, low, medium, or high/);
+  }
+  assert.deepEqual(summary.THINKING_MODES, ["off", "low", "medium", "high"]);
+});
+
+test("thinking mode flips reasoning switches and reserves extra output tokens per provider", async () => {
+  // Ollama: think enabled and num_predict grows by the mode's budget.
+  const ollamaHttp = fakeHttp([tags(), chat()]);
+  await summary.summarize(SOURCE, { ...ollamaHttp, thinkingMode: "high" });
+  const ollamaBody = JSON.parse(ollamaHttp.calls[1].options.body);
+  assert.equal(ollamaBody.think, true);
+  assert.equal(ollamaBody.options.num_predict, 500 + 4096);
+
+  // LM Studio: reasoning_effort replaces "none" and max_tokens grows.
+  const lmHttp = fakeHttp([tags([lmModel()]), lmResponse()]);
+  await summary.summarize({ ...SOURCE, model: "lmstudio:prism-ml/bonsai-27b" }, { ...lmHttp, thinkingMode: "medium" });
+  const lmBody = JSON.parse(lmHttp.calls[1].options.body);
+  assert.equal(lmBody.reasoning_effort, "medium");
+  assert.equal(lmBody.max_tokens, 500 + 2048);
+
+  // MLX: enable_thinking plus reasoning_effort.
+  const mlxHttp = fakeHttp([mlxModels(), lmResponse()]);
+  await summary.summarize({ ...SOURCE, model: "mlx:mlx-community/Qwen3.6-35B-A3B-4bit" }, { ...mlxHttp, thinkingMode: "low" });
+  const mlxBody = JSON.parse(mlxHttp.calls[1].options.body);
+  assert.equal(mlxBody.enable_thinking, true);
+  assert.equal(mlxBody.reasoning_effort, "low");
+  assert.equal(mlxBody.max_tokens, 500 + 1024);
+
+  // OpenAI: reasoning_effort only appears with an active mode.
+  const openaiHttp = fakeHttp([
+    jsonResponse({ data: [{ id: "gpt-5.6-sol", capabilities: { type: "chat", limits: { max_context_window_tokens: 200000 } } }] }),
+    lmResponse()
+  ]);
+  await summary.summarize({ ...SOURCE, model: "openai:gpt-5.6-sol" }, { ...openaiHttp, apiKey: "sk-test", thinkingMode: "medium" });
+  const openaiBody = JSON.parse(openaiHttp.calls[1].options.body);
+  assert.equal(openaiBody.reasoning_effort, "medium");
+  assert.equal(openaiBody.max_tokens, 500 + 2048);
+
+  // Copilot chat completions gains reasoning_effort; Gemini swaps its default "low".
+  const copilotHttp = fakeHttp([
+    jsonResponse({ data: [{ id: "claude-opus-5.5", capabilities: { type: "chat", limits: { max_context_window_tokens: 1000000 } } }] }),
+    jsonResponse({ choices: [{ finish_reason: "stop", message: { role: "assistant", content: JSON.stringify(OUTPUT) } }] })
+  ]);
+  await summary.summarize({ ...SOURCE, model: "copilot:claude-opus-5.5" },
+    { ...copilotHttp, apiKey: "gho_test_token", thinkingMode: "high" });
+  const copilotBody = JSON.parse(copilotHttp.calls[1].options.body);
+  assert.equal(copilotBody.reasoning_effort, "high");
+  assert.equal(copilotBody.max_tokens, 500 + 4096);
+
+  const geminiHttp = fakeHttp([
+    jsonResponse({ data: [{ id: "gemini-2.5-flash" }] }),
+    jsonResponse({ choices: [{ finish_reason: "stop", message: { role: "assistant", content: JSON.stringify(OUTPUT) } }] })
+  ]);
+  await summary.summarize({ ...SOURCE, model: "gemini:gemini-2.5-flash" },
+    { ...geminiHttp, apiKey: "AIza_test", thinkingMode: "high" });
+  const geminiBody = JSON.parse(geminiHttp.calls[1].options.body);
+  assert.equal(geminiBody.reasoning_effort, "high");
+  assert.equal(geminiBody.max_tokens, Math.max(500 + 4096, 1600));
+
+  // Copilot /responses uses reasoning.effort and a larger max_output_tokens.
+  const responsesHttp = fakeHttp([
+    jsonResponse({
+      data: [{
+        id: "gpt-5.4-nano",
+        supported_endpoints: ["/responses"],
+        capabilities: { type: "chat", limits: { max_context_window_tokens: 400000 } }
+      }]
+    }),
+    jsonResponse({
+      status: "completed",
+      output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: JSON.stringify(OUTPUT) }] }]
+    })
+  ]);
+  await summary.summarize({ ...SOURCE, model: "copilot:gpt-5.4-nano" },
+    { ...responsesHttp, apiKey: "gho_test_token", thinkingMode: "medium" });
+  const responsesBody = JSON.parse(responsesHttp.calls[1].options.body);
+  assert.deepEqual(responsesBody.reasoning, { effort: "medium" });
+  assert.equal(responsesBody.max_output_tokens, 500 + 2048);
+
+  // Anthropic: thinking block, omitted temperature, max_tokens strictly above the budget,
+  // and thinking blocks are skipped when extracting the final text.
+  const anthropicHttp = fakeHttp([
+    jsonResponse({ data: [{ id: "claude-sonnet-4-5", display_name: "Claude Sonnet 4.5" }] }),
+    jsonResponse({
+      stop_reason: "end_turn",
+      content: [
+        { type: "thinking", thinking: "Internal reasoning is never returned to the caller." },
+        { type: "text", text: JSON.stringify(OUTPUT) }
+      ]
+    })
+  ]);
+  const anthropicOut = await summary.summarize({ ...SOURCE, model: "anthropic:claude-sonnet-4-5" },
+    { ...anthropicHttp, apiKey: "sk-ant-test", thinkingMode: "medium" });
+  assert.deepEqual(anthropicOut, OUTPUT);
+  const anthropicBody = JSON.parse(anthropicHttp.calls[1].options.body);
+  assert.deepEqual(anthropicBody.thinking, { type: "enabled", budget_tokens: 2048 });
+  assert.equal(anthropicBody.temperature, undefined);
+  assert.equal(anthropicBody.max_tokens, Math.max(500 + 2048, 2049));
+  assert.ok(anthropicBody.max_tokens > anthropicBody.thinking.budget_tokens);
+});
+
+test("a cloud model that rejects reasoning_effort with HTTP 400 retries once without it", async () => {
+  const models = jsonResponse({
+    data: [{ id: "claude-opus-5.5", capabilities: { type: "chat", limits: { max_context_window_tokens: 1000000 } } }]
+  });
+  const http = fakeHttp([
+    models,
+    new Response("", { status: 400, headers: { "content-type": "application/json" } }),
+    jsonResponse({ choices: [{ finish_reason: "stop", message: { role: "assistant", content: JSON.stringify(OUTPUT) } }] })
+  ]);
+  const result = await summary.summarize({ ...SOURCE, model: "copilot:claude-opus-5.5" },
+    { ...http, apiKey: "gho_test_token", thinkingMode: "high" });
+  assert.deepEqual(result, OUTPUT);
+  assert.equal(http.calls.length, 3, "one model list, one rejected attempt, one plain retry");
+  const first = JSON.parse(http.calls[1].options.body);
+  const second = JSON.parse(http.calls[2].options.body);
+  assert.equal(first.reasoning_effort, "high");
+  assert.equal(second.reasoning_effort, undefined);
+  assert.equal(second.max_tokens, 500);
+
+  // With thinking off, a 400 is a normal failure and is never retried.
+  const noThinking = fakeHttp([
+    jsonResponse({
+      data: [{ id: "claude-opus-5.5", capabilities: { type: "chat", limits: { max_context_window_tokens: 1000000 } } }]
+    }),
+    new Response("", { status: 400, headers: { "content-type": "application/json" } })
+  ]);
+  await assert.rejects(
+    summary.summarize({ ...SOURCE, model: "copilot:claude-opus-5.5" }, { ...noThinking, apiKey: "gho_test_token" }),
+    /HTTP 400/
+  );
+  assert.equal(noThinking.calls.length, 2);
 });
 
 function briefingReply(content) {
@@ -804,15 +947,11 @@ test("malformed, incomplete, truncated, non-assistant, and tool responses never 
   }
 });
 
-test("structured output must have exactly four correctly typed fields within their limits", async () => {
+test("structured output rejects only structurally unusable responses", async () => {
   for (const value of [
     null, [], "summary", {}, { summary: "Text." }, { action: "" },
     { ...OUTPUT, summary: "" }, { ...OUTPUT, summary: " \n " }, { ...OUTPUT, summary: 10 },
-    { ...OUTPUT, summary: "s".repeat(401) }, { ...OUTPUT, action: "a".repeat(201) },
-    { ...OUTPUT, action: null }, { ...OUTPUT, action: false }, { ...OUTPUT, action: " \n " },
-    { ...OUTPUT, extra: "No extra fields" }, { ...OUTPUT, html: "<p>Not allowed as a field</p>" },
-    { ...OUTPUT, response: "yes" }, { ...OUTPUT, evidence: null }, { ...OUTPUT, evidence: "x".repeat(501) },
-    { ...OUTPUT, response: "needs_response" }, { ...OUTPUT, response: "fyi", evidence: "Not allowed for FYI" }
+    { ...OUTPUT, response: "yes" }, { ...OUTPUT, response: 7 }
   ]) {
     await assert.rejects(summary.summarize(SOURCE, fakeHttp([tags(), chat(value)])), /invalid summary/);
   }
@@ -822,6 +961,41 @@ test("structured output must have exactly four correctly typed fields within the
     })])), /requested summary JSON/);
   }
   await assert.rejects(summary.summarize(SOURCE, fakeHttp([tags(), chat({ ...OUTPUT, summary: "Please review this.", action: "  please   REVIEW this. " })])), /repeated its entire summary/);
+});
+
+test("minor model formatting slips are sanitized instead of rejected", async () => {
+  const http = fakeHttp([tags(), chat({
+    ...OUTPUT, summary: `  ${"s".repeat(401)}  `, action: `  ${"a".repeat(201)}  `,
+    response: " Needs Response. ", evidence: "Please review the compatibility check."
+  })]);
+  // The over-long summary and action are clamped and the response label normalized;
+  // without a viewer mention the evidence gate then degrades needs_response to unclear.
+  const result = await summary.summarize(SOURCE, http);
+  assert.equal(result.summary.length, 400);
+  assert.ok(result.summary.startsWith("s"));
+  assert.equal(result.action.length, 200);
+  assert.equal(result.response, "unclear");
+  const http2 = fakeHttp([tags(), chat({ ...OUTPUT, response: "FYI", evidence: "" })]);
+  assert.deepEqual(await summary.summarize(SOURCE, http2), { ...OUTPUT, response: "fyi" });
+  const http3 = fakeHttp([tags(), chat({ ...OUTPUT, summary: "  Padded summary.  ", action: "  Padded action.  ", response: "unclear" })]);
+  assert.deepEqual(await summary.summarize(SOURCE, http3), { ...OUTPUT, summary: "Padded summary.", action: "Padded action.", response: "unclear" });
+});
+
+test("recoverable response/evidence slips are sanitized instead of throwing", () => {
+  const legacy = { summary: "A short update.", action: "", response: "fyi", evidence: "" };
+  // Non-needs_response with stray evidence: clear the evidence, keep the summary.
+  assert.deepEqual(summary.validateResult({ ...legacy, evidence: "Stray evidence." }), legacy);
+  // needs_response without action or evidence: downgrade to unclear, keeping the action.
+  assert.deepEqual(summary.validateResult({ ...legacy, response: "needs_response", action: "Fix it." }), {
+    ...legacy, response: "unclear", action: "Fix it."
+  });
+  assert.deepEqual(summary.validateResult({ ...legacy, response: "needs_response", evidence: "Only evidence." }), {
+    ...legacy, response: "unclear"
+  });
+  // Over-long evidence is clamped, and non-string action/evidence coerce safely.
+  assert.equal(summary.validateResult({ ...legacy, response: "needs_response", action: "Fix it.",
+    evidence: "x".repeat(600) }).evidence.length <= 500, true);
+  assert.deepEqual(summary.validateResult({ ...legacy, action: null, evidence: null }), legacy);
 });
 
 test("valid output is returned verbatim, including ordinary angle brackets and the empty action", async () => {
@@ -869,7 +1043,10 @@ test("response evidence requires an exact source quote, exact viewer mention, an
       ...output, response: "unclear", evidence: ""
     });
   }
-  assert.throws(() => summary.validateResult({ ...output, action: "" }, source), /invalid summary/);
+  // An otherwise-valid needs_response missing its action downgrades instead of failing.
+  assert.deepEqual(summary.validateResult({ ...output, action: "" }, source), {
+    ...output, action: "", response: "unclear", evidence: ""
+  });
 });
 
 test("viewer identity is normalized for the model but never coerced from malformed input", async () => {
@@ -1137,11 +1314,15 @@ test("summary signals are optional, validated, and deadlines must be quoted from
   assert.deepEqual(summary.validateResult(legacy), legacy);
   const withSignals = { ...legacy, blocker: true, resolved: false, deadline: "by Friday" };
   assert.deepEqual(summary.validateResult(withSignals), withSignals);
-  for (const bad of [
-    { ...legacy, blocker: "yes", resolved: false, deadline: "" },
-    { ...legacy, blocker: false, resolved: false, deadline: "x".repeat(81) },
-    { ...legacy, blocker: false, resolved: false }
-  ]) assert.throws(() => summary.validateResult(bad), /invalid summary/);
+  // Wrongly typed or missing signals coerce safely instead of rejecting.
+  assert.deepEqual(summary.validateResult({ ...legacy, blocker: "yes", resolved: false, deadline: "" }),
+    { ...legacy, blocker: false, resolved: false, deadline: "" });
+  assert.deepEqual(summary.validateResult({ ...legacy, blocker: false, resolved: false, deadline: "x".repeat(81) }),
+    { ...legacy, blocker: false, resolved: false, deadline: "x".repeat(80) });
+  assert.deepEqual(summary.validateResult({ ...legacy, blocker: false, resolved: false }),
+    { ...legacy, blocker: false, resolved: false, deadline: "" });
+  assert.deepEqual(summary.validateResult({ ...legacy, blocker: true, resolved: true, deadline: "by Friday", extra: 1 }),
+    { ...legacy, blocker: true, resolved: true, deadline: "by Friday" });
 
   const source = { ...SOURCE, text: "We need this merged by Friday so the release can ship." };
   const quoted = { ...legacy, blocker: true, resolved: false, deadline: "by  Friday" };
@@ -1168,4 +1349,86 @@ test("the prompt explains quotes, code, retractions, tasks, and teams", async ()
   for (const cue of [/'>' are QUOTED/, /'On <date>, <name> wrote:'/, /``` fences/, /Struck-through/, /'\[x\]'/, /@org\/team/]) {
     assert.match(prompt, cue);
   }
+});
+
+test("cloud fallback tries at most three models and stops immediately on auth failures", async () => {
+  const cloudModels = (ids) => jsonResponse({
+    data: ids.map((id) => ({ id, capabilities: { type: "chat", limits: { max_context_window_tokens: 200000 } } }))
+  });
+  const httpFail = (status) => new Response("", { status, headers: { "content-type": "application/json" } });
+
+  // One failing provider rotates through a bounded set of three models only.
+  const capped = fakeHttp([
+    cloudModels(["claude-sonnet-5.5", "gpt-5.4-nano", "claude-haiku-5.5", "gemini-4-argon", "claude-opus-5.5"]),
+    httpFail(500), httpFail(500), httpFail(500)
+  ]);
+  await assert.rejects(
+    summary.summarize({ ...SOURCE, model: "copilot:claude-sonnet-5.5" }, { ...capped, apiKey: "gho_test_token" }),
+    /HTTP 500/
+  );
+  assert.equal(capped.calls.length, 4, "one model list plus exactly three chat attempts");
+
+  // A 401 halts the fallback loop; other models are not retried.
+  const authFail = fakeHttp([
+    cloudModels(["claude-sonnet-5.5", "gpt-5.4-nano", "claude-haiku-5.5"]),
+    httpFail(401)
+  ]);
+  const error = await summary
+    .summarize({ ...SOURCE, model: "copilot:claude-sonnet-5.5" }, { ...authFail, apiKey: "gho_test_token" })
+    .catch((caught) => caught);
+  assert.equal(error.status, 401);
+  assert.match(error.message, /rejected the token \(HTTP 401\)/);
+  assert.equal(authFail.calls.length, 2, "auth failures are account-wide and never retried on other models");
+});
+
+test("cloud model lists persist in chrome.storage.session across service-worker restarts", async () => {
+  const sessionStore = {};
+  let offline = false;
+  let fetchCalls = 0;
+  const chromeStub = {
+    storage: {
+      session: {
+        get: async (keys) => Object.fromEntries(
+          (Array.isArray(keys) ? keys : [keys])
+            .filter((key) => Object.hasOwn(sessionStore, key))
+            .map((key) => [key, sessionStore[key]])
+        ),
+        set: async (updates) => { Object.assign(sessionStore, updates); }
+      }
+    }
+  };
+  const fetchStub = async () => {
+    fetchCalls++;
+    if (offline) throw new Error("Network must not be used after the session cache is warm");
+    return jsonResponse({
+      data: [{ id: "claude-opus-5.5", capabilities: { type: "chat", limits: { max_context_window_tokens: 1000000 } } }]
+    });
+  };
+  const makeWorker = () => {
+    const context = {
+      chrome: chromeStub, fetch: fetchStub, console, DOMException, AbortController, AbortSignal,
+      setTimeout, clearTimeout, TextDecoder, TextEncoder, Response, Headers, URL, crypto
+    };
+    vm.runInNewContext(readFileSync(require.resolve("../summary.js"), "utf8"), context);
+    return context.GitHubSubscriptionSummary;
+  };
+  const apiKey = "gho_test_token_abcdef123456";
+
+  const first = makeWorker();
+  const models = await first.listModels({ provider: "copilot", apiKey });
+  assert.equal(fetchCalls, 1);
+  assert.ok(Object.keys(sessionStore).some((key) => key.startsWith("gns:models:copilot:")),
+    "the model list is persisted to session storage");
+  for (const key of Object.keys(sessionStore)) {
+    assert.ok(!key.includes("abcdef123456") && !key.includes("gho_test"),
+      "no raw API-token fragment is ever stored in the cache key");
+  }
+
+  // Simulate an MV3 service-worker restart: fresh module, empty in-memory
+  // cache, session storage intact, and no network allowed afterwards.
+  offline = true;
+  const restarted = makeWorker();
+  const reloaded = await restarted.listModels({ provider: "copilot", apiKey });
+  assert.equal(fetchCalls, 1, "a restart reuses the session cache instead of refetching");
+  assert.deepEqual(reloaded, models);
 });

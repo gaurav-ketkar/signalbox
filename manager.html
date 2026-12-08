@@ -23,237 +23,360 @@ FORM: A compact list editor extending GitHub's established interface. No concept
     <main>
       <header class="page-header">
         <div class="header-titles">
-          <h1>Subscriptions</h1>
-          <p class="intro">Signalbox — your GitHub inbox, narrowed to pure signal.</p>
+          <h1>Signalbox</h1>
+          <p class="intro">Your GitHub inbox, narrowed to pure signal.</p>
         </div>
         <div class="header-actions">
-          <nav class="section-nav" aria-label="Settings sections">
-            <a href="#saved-heading">List</a>
-            <a href="#summaries-heading">AI Models</a>
-            <a href="#priority-rules-heading">Priority Rules</a>
-          </nav>
           <a class="inbox-link" href="https://github.com/notifications#subscriptions" target="_blank" rel="noopener noreferrer">Open filtered inbox <span aria-hidden="true">&rarr;</span></a>
+          <button id="open-manager" class="text-button" type="button" hidden>Settings</button>
         </div>
       </header>
 
-      <section id="current-page" class="current-page" aria-label="Current GitHub item" hidden>
-        <div>
-          <span class="field-label">This page</span>
-          <span id="current-label"></span>
-          <span id="current-meta" class="item-type" hidden></span>
-        </div>
-        <button id="save-current" type="button">Add this page</button>
-      </section>
+      <div class="settings-layout">
+        <nav class="settings-rail" aria-label="Settings sections">
+          <a class="rail-link is-active" href="#subscriptions" data-pane="subscriptions" aria-current="page">Subscriptions</a>
+          <a class="rail-link" href="#ai" data-pane="ai">AI &amp; Summaries</a>
+          <a class="rail-link" href="#priority" data-pane="priority">Priority rules</a>
+          <a class="rail-link" href="#data" data-pane="data">Cache &amp; Data</a>
+        </nav>
 
-      <section class="workspace-grid" aria-label="Subscriptions and saved items">
-        <div class="workspace-add">
-          <form id="add-form">
-            <label for="links">Add GitHub links</label>
-            <textarea id="links" name="links" rows="3" maxlength="100000" placeholder="https://github.com/owner/repo/issues/123&#10;owner/repo#456" aria-describedby="links-help" spellcheck="false" required></textarea>
-            <p id="links-help" class="help">One link per line. Issues, pull requests, discussions, releases, and commits.</p>
-            <div class="form-actions">
-              <button id="add-button" class="primary" type="submit" disabled>Add subscriptions</button>
-              <span class="help">Stored in this Chrome profile.</span>
+        <div class="settings-content">
+          <section id="pane-subscriptions" class="settings-pane" aria-labelledby="subscriptions-heading">
+            <div class="pane-heading">
+              <h2 id="subscriptions-heading">Subscriptions</h2>
+              <p class="help">Exact links you follow. Signalbox shows their latest activity in your filtered inbox.</p>
             </div>
-          </form>
-          <p id="error" class="error" role="alert" hidden></p>
-          <p id="status" class="status" role="status" aria-live="polite">Loading your list...</p>
-        </div>
 
-        <section class="saved-section saved-list-panel" aria-labelledby="saved-heading">
-          <div class="list-header">
-            <h2 id="saved-heading">Your list <span id="saved-count" class="count">0</span></h2>
-            <button id="export" class="text-button" type="button" disabled>Export links</button>
-          </div>
-          <label class="sr-only" for="search">Filter saved subscriptions</label>
-          <input id="search" type="search" placeholder="Find by title or repository" autocomplete="off" hidden>
-          <ul id="saved-list" class="saved-list" aria-label="Saved subscriptions"></ul>
-          <section id="closed-group" class="closed-group" aria-labelledby="closed-heading" hidden>
-            <div class="closed-header">
-              <h3 id="closed-heading">Closed <span id="closed-count" class="count">0</span></h3>
-              <button id="remove-closed" class="remove-closed-button" type="button">Remove all</button>
-            </div>
-            <ul id="closed-list" class="saved-list closed-list" aria-label="Closed subscriptions"></ul>
+            <section id="current-page" class="current-page" aria-label="Current GitHub item" hidden>
+              <div>
+                <span class="field-label">This page</span>
+                <span id="current-label"></span>
+                <span id="current-meta" class="item-type" hidden></span>
+              </div>
+              <button id="save-current" type="button">Add this page</button>
+            </section>
+
+            <section class="workspace-grid" aria-label="Subscriptions and saved items">
+              <div class="workspace-add">
+                <form id="add-form">
+                  <label for="links">Add GitHub links</label>
+                  <textarea id="links" name="links" rows="3" maxlength="100000" placeholder="https://github.com/owner/repo/issues/123&#10;owner/repo#456" aria-describedby="links-help" spellcheck="false" required></textarea>
+                  <p id="links-help" class="help">One link per line. Issues, pull requests, discussions, releases, and commits.</p>
+                  <div class="form-actions">
+                    <button id="add-button" class="primary" type="submit" disabled>Add subscriptions</button>
+                    <span class="help">Stored in this Chrome profile.</span>
+                  </div>
+                </form>
+                <p id="error" class="error" role="alert" hidden></p>
+                <p id="status" class="status" role="status" aria-live="polite">Loading your list...</p>
+                <div class="form-actions io-actions">
+                  <button id="import-links" class="text-button" type="button">Import JSON</button>
+                  <button id="export-json" class="text-button" type="button" disabled>Export JSON</button>
+                  <input id="import-file" type="file" accept=".json,application/json,text/plain" hidden>
+                </div>
+              </div>
+
+              <section class="saved-section saved-list-panel" aria-labelledby="saved-heading">
+                <div class="list-header">
+                  <h2 id="saved-heading">Your list <span id="saved-count" class="count">0</span></h2>
+                  <button id="export" class="text-button" type="button" disabled>Export links</button>
+                </div>
+                <label class="sr-only" for="search">Filter saved subscriptions</label>
+                <input id="search" type="search" placeholder="Find by title or repository" autocomplete="off" hidden>
+                <ul id="saved-list" class="saved-list" aria-label="Saved subscriptions"></ul>
+                <section id="closed-group" class="closed-group" aria-labelledby="closed-heading" hidden>
+                  <div class="closed-header">
+                    <h3 id="closed-heading">Closed <span id="closed-count" class="count">0</span></h3>
+                    <button id="remove-closed" class="remove-closed-button" type="button">Remove all</button>
+                  </div>
+                  <ul id="closed-list" class="saved-list closed-list" aria-label="Closed subscriptions"></ul>
+                </section>
+                <p id="details-hint" class="help details-hint" hidden></p>
+                <p id="list-status" class="sr-only" role="status" aria-live="polite"></p>
+                <div id="undo-bar" class="undo-bar" hidden>
+                  <span id="undo-text"></span>
+                  <button id="undo" class="text-button" type="button">Undo</button>
+                  <button id="undo-dismiss" class="undo-dismiss" type="button" aria-label="Dismiss">&times;</button>
+                </div>
+                <div id="empty" class="empty" hidden>
+                  <h3>No subscriptions yet</h3>
+                  <p>Add links on the left, or click the bookmark icon on any GitHub issue, PR, or notification.</p>
+                </div>
+                <p id="no-results" class="help" hidden>No saved items match this search.</p>
+              </section>
+            </section>
           </section>
-          <p id="details-hint" class="help details-hint" hidden></p>
-          <p id="list-status" class="sr-only" role="status" aria-live="polite"></p>
-          <div id="undo-bar" class="undo-bar" hidden>
-            <span id="undo-text"></span>
-            <button id="undo" class="text-button" type="button">Undo</button>
-            <button id="undo-dismiss" class="undo-dismiss" type="button" aria-label="Dismiss">&times;</button>
-          </div>
-          <div id="empty" class="empty" hidden>
-            <h3>No subscriptions yet</h3>
-            <p>Add links on the left, or click the bookmark icon on any GitHub issue, PR, or notification.</p>
-          </div>
-          <p id="no-results" class="help" hidden>No saved items match this search.</p>
-        </section>
-      </section>
 
-      <section id="summaries" class="saved-section" aria-labelledby="summaries-heading">
-        <div class="section-intro">
-          <h2 id="summaries-heading">AI summaries &amp; model routing</h2>
-          <p class="help">Use a $0 local model on this Mac (Splash, LM Studio, Ollama, or MLX) or connect GitHub Copilot, OpenAI, Anthropic, or Gemini. Route row summaries and Today's P1s to different models if you like.</p>
-        </div>
-
-        <form id="summary-form">
-          <div class="model-slots-grid">
-            <div class="model-slot">
-              <div class="slot-header">
-                <h3>Row summaries</h3>
-                <span class="slot-badge">Inbox · Priority · Subscriptions</span>
-              </div>
-              <p class="help">Summarizes individual notification threads inline and flags direct asks.</p>
-
-              <label class="server-label" for="summary-server">Provider</label>
-              <div class="connect-row">
-                <select id="summary-server">
-                  <optgroup label="Local on this Mac ($0 · 100% On-Device)">
-                    <option value="splash">Splash (default · :8000)</option>
-                    <option value="lmstudio">LM Studio (:1234)</option>
-                    <option value="ollama">Ollama (:11434)</option>
-                    <option value="mlx">Local MLX (:8080)</option>
-                  </optgroup>
-                  <optgroup label="Cloud Providers (Subscription or API Key)">
-                    <option value="copilot">GitHub Copilot</option>
-                    <option value="openai">OpenAI</option>
-                    <option value="anthropic">Anthropic</option>
-                    <option value="gemini">Google Gemini</option>
-                  </optgroup>
-                </select>
-                <button id="connect-models" type="button">Connect to local server</button>
-              </div>
-
-              <div id="summary-api-key-group" class="api-key-group" hidden>
-                <label class="server-label" for="summary-api-key" id="summary-api-key-label">API token</label>
-                <input id="summary-api-key" type="password" autocomplete="off" spellcheck="false" placeholder="Paste your token or API key">
-                <p id="summary-api-key-help" class="help">Stored only in this Chrome profile (never exported).</p>
-              </div>
-
-              <label class="server-label" for="summary-model">Model</label>
-              <select id="summary-model" aria-describedby="summary-help" disabled>
-                <option value="">Connect to list installed models</option>
-              </select>
+          <section id="pane-ai" class="settings-pane" aria-labelledby="summaries-heading" hidden>
+            <div class="pane-heading">
+              <h2 id="summaries-heading">AI &amp; Summaries</h2>
+              <p class="help">Use a $0 local model on this Mac (Splash, LM Studio, Ollama, or MLX) or connect GitHub Copilot, OpenAI, Anthropic, or Gemini. Route row summaries and Today's P1s to different models if you like.</p>
             </div>
 
-            <div class="model-slot briefing-routing-box">
-              <div class="slot-header">
-                <h3>Today's P1s, summarized</h3>
-                <span class="slot-badge">Once a day · Today view</span>
-              </div>
-              <p class="help">Turns your P1 row summaries into a short, scannable list (~1,000 tokens/day).</p>
+            <div class="provider-status" role="status">
+              <span id="provider-status-dot" class="status-dot" data-state="checking"></span>
+              <span id="provider-status-text">Checking provider...</span>
+              <button id="refresh-provider-status" class="text-button" type="button" disabled>Test connection</button>
+            </div>
 
-              <label class="server-label" for="briefing-server">Provider override</label>
-              <select id="briefing-server">
-                <option value="">Same as row summaries model (default)</option>
-                <optgroup label="Local on this Mac ($0)">
-                  <option value="splash">Splash (:8000)</option>
-                  <option value="lmstudio">LM Studio (:1234)</option>
-                  <option value="ollama">Ollama (:11434)</option>
-                  <option value="mlx">Local MLX (:8080)</option>
-                </optgroup>
-                <optgroup label="Cloud Frontier Models">
-                  <option value="copilot">GitHub Copilot</option>
-                  <option value="openai">OpenAI</option>
-                  <option value="anthropic">Anthropic</option>
-                  <option value="gemini">Google Gemini</option>
-                </optgroup>
-              </select>
+            <form id="summary-form">
+              <div class="model-slots-grid">
+                <div class="model-slot">
+                  <div class="slot-header">
+                    <h3>Row summaries</h3>
+                    <span class="slot-badge">Inbox · Priority · Subscriptions</span>
+                  </div>
+                  <p class="help">Summarizes individual notification threads inline and flags direct asks.</p>
 
-              <div id="briefing-override-controls" hidden>
-                <div id="briefing-api-key-group" class="api-key-group" hidden>
-                  <label class="server-label" for="briefing-api-key" id="briefing-api-key-label">API token for Today's P1s</label>
-                  <input id="briefing-api-key" type="password" autocomplete="off" spellcheck="false" placeholder="Paste your token or API key">
-                </div>
-                <label class="server-label" for="briefing-model">Model for Today's P1s</label>
-                <div class="connect-row">
-                  <select id="briefing-model" disabled>
-                    <option value="">Connect to list available models</option>
+                  <label class="server-label" for="summary-server">Provider</label>
+                  <div class="connect-row">
+                    <select id="summary-server">
+                      <optgroup label="Local on this Mac ($0 · 100% On-Device)">
+                        <option value="splash">Splash (default · :8000)</option>
+                        <option value="lmstudio">LM Studio (:1234)</option>
+                        <option value="ollama">Ollama (:11434)</option>
+                        <option value="mlx">Local MLX (:8080)</option>
+                      </optgroup>
+                      <optgroup label="Cloud Providers (Subscription or API Key)">
+                        <option value="copilot">GitHub Copilot</option>
+                        <option value="openai">OpenAI</option>
+                        <option value="anthropic">Anthropic</option>
+                        <option value="gemini">Google Gemini</option>
+                      </optgroup>
+                    </select>
+                    <button id="connect-models" type="button">Connect to local server</button>
+                  </div>
+
+                  <div id="summary-api-key-group" class="api-key-group" hidden>
+                    <label class="server-label" for="summary-api-key" id="summary-api-key-label">API token</label>
+                    <input id="summary-api-key" type="password" autocomplete="off" spellcheck="false" placeholder="Paste your token or API key">
+                    <p id="summary-api-key-help" class="help">Stored only in this Chrome profile (never exported).</p>
+                  </div>
+
+                  <label class="server-label" for="summary-model">Model</label>
+                  <select id="summary-model" aria-describedby="summary-help" disabled>
+                    <option value="">Connect to list installed models</option>
                   </select>
-                  <button id="connect-briefing-models" type="button">Connect</button>
+
+                  <label class="server-label" for="summary-thinking">Thinking / reasoning effort</label>
+                  <select id="summary-thinking">
+                    <option value="off" selected>Off — fastest, lowest cost</option>
+                    <option value="low">Low — quick reasoning</option>
+                    <option value="medium">Medium — balanced reasoning</option>
+                    <option value="high">High — deep reasoning, slower</option>
+                  </select>
+                </div>
+
+                <div class="model-slot briefing-routing-box">
+                  <div class="slot-header">
+                    <h3>Today's P1s, summarized</h3>
+                    <span class="slot-badge">Once a day · Today view</span>
+                  </div>
+                  <p class="help">Turns your P1 row summaries into a short, scannable list (~1,000 tokens/day).</p>
+
+                  <label class="checkbox-label" for="briefing-override-toggle">
+                    <input id="briefing-override-toggle" type="checkbox">
+                    <span>Use a different model for Today's P1s</span>
+                  </label>
+
+                  <div id="briefing-override-controls" hidden>
+                    <label class="server-label" for="briefing-server">Provider override</label>
+                    <select id="briefing-server">
+                      <option value="">Same as row summaries model (default)</option>
+                      <optgroup label="Local on this Mac ($0)">
+                        <option value="splash">Splash (:8000)</option>
+                        <option value="lmstudio">LM Studio (:1234)</option>
+                        <option value="ollama">Ollama (:11434)</option>
+                        <option value="mlx">Local MLX (:8080)</option>
+                      </optgroup>
+                      <optgroup label="Cloud Frontier Models">
+                        <option value="copilot">GitHub Copilot</option>
+                        <option value="openai">OpenAI</option>
+                        <option value="anthropic">Anthropic</option>
+                        <option value="gemini">Google Gemini</option>
+                      </optgroup>
+                    </select>
+
+                    <div id="briefing-api-key-group" class="api-key-group" hidden>
+                      <label class="server-label" for="briefing-api-key" id="briefing-api-key-label">API token for Today's P1s</label>
+                      <input id="briefing-api-key" type="password" autocomplete="off" spellcheck="false" placeholder="Paste your token or API key">
+                    </div>
+                    <label class="server-label" for="briefing-model">Model for Today's P1s</label>
+                    <div class="connect-row">
+                      <select id="briefing-model" disabled>
+                        <option value="">Connect to list available models</option>
+                      </select>
+                      <button id="connect-briefing-models" type="button">Connect</button>
+                    </div>
+                  </div>
+
+                  <details id="briefing-style" class="prompt-editor">
+                    <summary>
+                      <span class="prompt-editor-title">Edit the Today's P1s prompt</span>
+                      <span id="briefing-style-state" class="slot-badge">Default</span>
+                    </summary>
+                    <div class="prompt-editor-body">
+                      <p class="help">Change the tone, length, or focus of each line. Signalbox adds fixed rules after your text, so the list format, links, and full titles always stay the same.</p>
+                      <label for="briefing-instructions">Style instructions</label>
+                      <textarea id="briefing-instructions" rows="9" maxlength="2000" spellcheck="true" aria-describedby="briefing-instructions-count"></textarea>
+                      <div class="prompt-editor-footer">
+                        <span id="briefing-instructions-count" class="help" aria-live="polite">0 / 2,000 characters</span>
+                        <button id="reset-briefing-instructions" class="text-button" type="button">Reset to default</button>
+                      </div>
+                      <details class="prompt-rules">
+                        <summary>Fixed rules Signalbox always adds</summary>
+                        <pre id="briefing-rules"></pre>
+                      </details>
+                    </div>
+                  </details>
+                </div>
+              </div>
+
+              <fieldset class="summary-mode-group">
+                <legend>Summary mode</legend>
+                <label class="radio-label" for="summary-automatic">
+                  <input id="summary-automatic" type="radio" name="summary-mode" value="automatic" disabled>
+                  <span><strong>Automatic</strong> — summarize when you open a notifications view</span>
+                </label>
+                <label class="radio-label" for="summary-ondemand">
+                  <input id="summary-ondemand" type="radio" name="summary-mode" value="ondemand" checked disabled>
+                  <span><strong>On demand</strong> — run Summarize comments when you choose</span>
+                </label>
+                <label class="radio-label" for="summary-manual-only">
+                  <input id="summary-manual-only" type="radio" name="summary-mode" value="perrow" disabled>
+                  <span><strong>Per-row only</strong> — hide bulk actions and summarize individual rows</span>
+                </label>
+              </fieldset>
+
+              <div class="summary-save-bar">
+                <div class="form-actions">
+                  <button id="save-summary-settings" class="primary" type="submit" disabled>Save summary settings</button>
+                  <button id="disable-summaries" class="text-button" type="button" hidden>Turn off summaries</button>
+                </div>
+                <p id="summary-help" class="help">Unread notifications are automatically restored to unread after summarization. Up to 200 summaries are cached locally for 30 days.</p>
+              </div>
+            </form>
+
+            <p id="summary-error" class="error" role="alert" hidden></p>
+            <p id="summary-status" class="status" role="status" aria-live="polite"></p>
+          </section>
+
+          <section id="pane-priority" class="settings-pane" aria-labelledby="priority-rules-heading" hidden>
+            <div class="pane-heading">
+              <h2 id="priority-rules-heading">Priority rules</h2>
+              <p class="help">Weight key teammates and repositories, or give issues opened by specific GitHub Apps highest priority in <strong>Priority</strong> and <strong>Today</strong>. Stored only in this Chrome profile.</p>
+            </div>
+            <form id="priority-rules-form">
+              <fieldset class="rules-group" id="key-people-group">
+                <legend>Key people</legend>
+                <p class="help">People whose notifications should rank higher. Tier 1 is urgent, tier 3 is normal.</p>
+                <ul id="key-people-list" class="rules-list" aria-label="Key people"></ul>
+                <div class="rules-add">
+                  <label class="sr-only" for="new-contact-username">Username</label>
+                  <input id="new-contact-username" type="text" placeholder="username" autocomplete="off" spellcheck="false">
+                  <label class="sr-only" for="new-contact-tier">Priority tier</label>
+                  <select id="new-contact-tier">
+                    <option value="1">Tier 1 · Urgent</option>
+                    <option value="2" selected>Tier 2 · High</option>
+                    <option value="3">Tier 3 · Normal</option>
+                  </select>
+                  <button id="add-contact" type="button">Add</button>
+                </div>
+              </fieldset>
+
+              <fieldset class="rules-group">
+                <legend>Core repositories</legend>
+                <p class="help">Repositories you actively work in.</p>
+                <ul id="core-repos-list" class="rules-list" aria-label="Core repositories"></ul>
+                <div class="rules-add">
+                  <label class="sr-only" for="new-core-repo">Repository</label>
+                  <input id="new-core-repo" type="text" placeholder="owner/repo" autocomplete="off" spellcheck="false">
+                  <button id="add-core-repo" type="button">Add</button>
+                </div>
+              </fieldset>
+
+              <fieldset class="rules-group">
+                <legend>Adjacent repositories</legend>
+                <p class="help">Teams and repos that occasionally matter.</p>
+                <ul id="adjacent-repos-list" class="rules-list" aria-label="Adjacent repositories"></ul>
+                <div class="rules-add">
+                  <label class="sr-only" for="new-adjacent-repo">Repository</label>
+                  <input id="new-adjacent-repo" type="text" placeholder="owner/repo" autocomplete="off" spellcheck="false">
+                  <button id="add-adjacent-repo" type="button">Add</button>
+                </div>
+              </fieldset>
+
+              <fieldset class="rules-group">
+                <legend>Highest-priority GitHub Apps</legend>
+                <p class="help">Issues opened by these GitHub Apps rank first in <strong>Priority</strong> and <strong>Today</strong>.</p>
+                <ul id="apps-list" class="rules-list" aria-label="Highest-priority GitHub Apps"></ul>
+                <div class="rules-add">
+                  <label class="sr-only" for="new-app-slug">GitHub App slug</label>
+                  <input id="new-app-slug" type="text" placeholder="app-slug" autocomplete="off" spellcheck="false">
+                  <button id="add-app" type="button">Add</button>
+                </div>
+              </fieldset>
+
+              <details id="priority-rules-advanced" class="advanced-json">
+                <summary>Advanced JSON</summary>
+                <p class="help">Edits here override the structured editors above until you save. Custom fields are preserved.</p>
+                <label class="sr-only" for="priority-rules-json">Priority rules (JSON)</label>
+                <textarea id="priority-rules-json" rows="6" spellcheck="false" placeholder='{"contacts":{"octocat":{"points":30,"tier":1,"role":"Manager"}},"coreRepos":["owner/repo"],"adjacentRepos":[],"highestPriorityApps":["example-app"]}'></textarea>
+              </details>
+
+              <div class="form-actions">
+                <button id="save-priority-rules" type="submit">Save priority rules</button>
+              </div>
+            </form>
+            <p id="priority-rules-error" class="error" role="alert" hidden></p>
+            <p id="priority-rules-status" class="status" role="status" aria-live="polite"></p>
+          </section>
+
+          <section id="pane-data" class="settings-pane" aria-labelledby="data-heading" hidden>
+            <div class="pane-heading">
+              <h2 id="data-heading">Cache &amp; Data</h2>
+              <p class="help">Everything Signalbox keeps on this machine. Clearing never touches your saved subscriptions.</p>
+            </div>
+
+            <dl class="data-stats">
+              <div><dt>Saved subscriptions</dt><dd id="stat-subscriptions">—</dd></div>
+              <div><dt>Cached summaries</dt><dd id="stat-summaries">—</dd></div>
+              <div><dt>Last inbox scan</dt><dd id="stat-scan">—</dd></div>
+            </dl>
+            <p id="local-data-counts" class="help" role="status">Loading saved data...</p>
+
+            <div class="danger-zone">
+              <div class="danger-row">
+                <div>
+                  <strong>Clear cached summaries &amp; scan cache</strong>
+                  <p class="help">Stops running summaries and forgets cached results. Your model settings stay.</p>
+                </div>
+                <div class="confirm-group">
+                  <button id="clear-summary-cache" class="text-button" type="button">Clear</button>
+                  <button id="confirm-clear-summary-cache" class="danger" type="button" hidden>Confirm clear</button>
+                  <button id="cancel-clear-summary-cache" class="text-button" type="button" hidden>Cancel</button>
+                </div>
+              </div>
+              <div class="danger-row">
+                <div>
+                  <strong>Reset caught-up state</strong>
+                  <p class="help">Makes notifications you marked as caught up visible again.</p>
+                </div>
+                <div class="confirm-group">
+                  <button id="clear-review-state" class="text-button" type="button">Reset</button>
+                  <button id="confirm-clear-review-state" class="danger" type="button" hidden>Confirm reset</button>
+                  <button id="cancel-clear-review-state" class="text-button" type="button" hidden>Cancel</button>
                 </div>
               </div>
             </div>
-          </div>
-
-          <details id="briefing-style" class="prompt-editor">
-            <summary>
-              <span class="prompt-editor-title">Edit the Today's P1s prompt</span>
-              <span id="briefing-style-state" class="slot-badge">Default</span>
-            </summary>
-            <div class="prompt-editor-body">
-              <p class="help">Change the tone, length, or focus of each line. Signalbox adds fixed rules after your text, so the list format, links, and full titles always stay the same.</p>
-              <label for="briefing-instructions">Style instructions</label>
-              <textarea id="briefing-instructions" rows="9" maxlength="2000" spellcheck="true" aria-describedby="briefing-instructions-count"></textarea>
-              <div class="prompt-editor-footer">
-                <span id="briefing-instructions-count" class="help" aria-live="polite">0 / 2,000 characters</span>
-                <button id="reset-briefing-instructions" class="text-button" type="button">Reset to default</button>
-              </div>
-              <details class="prompt-rules">
-                <summary>Fixed rules Signalbox always adds</summary>
-                <pre id="briefing-rules"></pre>
-              </details>
-            </div>
-          </details>
-
-          <div class="summary-behavior-group">
-            <label class="checkbox-label" for="summary-automatic">
-              <input id="summary-automatic" type="checkbox" disabled>
-              <span><strong>Summarize automatically</strong> when I open a notifications view</span>
-            </label>
-            <label class="checkbox-label" for="summary-manual-only">
-              <input id="summary-manual-only" type="checkbox" disabled>
-              <span><strong>Manual row clicks only</strong> — hide bulk "Summarize comments" to keep cloud costs near zero</span>
-            </label>
-          </div>
-
-          <div class="summary-save-bar">
-            <div class="form-actions">
-              <button id="save-summary-settings" class="primary" type="submit" disabled>Save summary settings</button>
-              <button id="disable-summaries" class="text-button" type="button" hidden>Turn off summaries</button>
-            </div>
-            <p id="summary-help" class="help">Unread notifications are automatically restored to unread after summarization. Up to 200 summaries are cached locally for 30 days.</p>
-          </div>
-        </form>
-
-        <p id="summary-error" class="error" role="alert" hidden></p>
-        <p id="summary-status" class="status" role="status" aria-live="polite"></p>
-
-        <div class="local-storage-bar">
-          <div>
-            <h3>Local cache &amp; review state</h3>
-            <p id="local-data-counts" class="help" role="status">Loading saved data...</p>
-          </div>
-          <div class="form-actions">
-            <button id="clear-summary-cache" class="text-button" type="button">Clear saved summaries</button>
-            <button id="clear-review-state" class="text-button" type="button">Reset caught-up state</button>
-          </div>
+            <p id="local-data-error" class="error" role="alert" hidden></p>
+            <p id="local-data-status" class="status" role="status" aria-live="polite"></p>
+          </section>
         </div>
-        <p id="local-data-error" class="error" role="alert" hidden></p>
-        <p id="local-data-status" class="status" role="status" aria-live="polite"></p>
-      </section>
-
-      <section id="priority-rules" class="saved-section" aria-labelledby="priority-rules-heading">
-        <div class="priority-rules-layout">
-          <div class="section-intro">
-            <h2 id="priority-rules-heading">Priority filter rules</h2>
-            <p class="help">Weight notifications from key teammates and core repositories in your <strong>Priority</strong> and <strong>Today</strong> views. Stored only in this Chrome profile.</p>
-          </div>
-          <form id="priority-rules-form">
-            <label for="priority-rules-json">Priority contacts &amp; repositories (JSON)</label>
-            <textarea id="priority-rules-json" rows="5" spellcheck="false" placeholder='{"contacts":{"octocat":{"points":30,"tier":1,"role":"Manager"}},"coreRepos":["owner/repo"],"adjacentRepos":[]}'></textarea>
-            <div class="form-actions">
-              <button id="save-priority-rules" type="submit">Save priority rules</button>
-            </div>
-          </form>
-        </div>
-        <p id="priority-rules-error" class="error" role="alert" hidden></p>
-        <p id="priority-rules-status" class="status" role="status" aria-live="polite"></p>
-      </section>
+      </div>
 
       <footer>
         <p>Shows your saved items with their latest update, without changing Watch or Subscription settings.</p>
-        <button id="open-manager" class="text-button" type="button" hidden>Manage in a full tab</button>
       </footer>
     </main>
   </body>

@@ -47,7 +47,7 @@ body {
 }
 
 main {
-  max-width: 920px;
+  max-width: 1060px;
   margin: 40px auto 56px;
   padding: 0 32px;
 }
@@ -113,24 +113,7 @@ a:hover {
   gap: 12px 20px;
 }
 
-.section-nav {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  font-size: 13px;
-}
-
-.section-nav a {
-  color: var(--muted);
-  font-weight: 500;
-}
-
-.section-nav a:hover {
-  color: var(--fg);
-  text-decoration: none;
-}
-
-[data-popup] .section-nav {
+[data-popup] .inbox-link {
   display: none;
 }
 
@@ -821,4 +804,356 @@ footer button {
     gap: 12px;
     margin-bottom: 24px;
   }
+}
+
+/* ---- Phase 3: settings layout (rail + content panes) ---- */
+
+.settings-layout {
+  display: grid;
+  grid-template-columns: 220px minmax(0, 1fr);
+  gap: 32px;
+  align-items: start;
+}
+
+.settings-rail {
+  position: sticky;
+  top: 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.rail-link {
+  display: block;
+  padding: 8px 12px;
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
+  text-decoration: none;
+}
+
+.rail-link:hover {
+  background: var(--subtle);
+  color: var(--fg);
+  text-decoration: none;
+}
+
+.rail-link:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.rail-link.is-active {
+  background: var(--subtle);
+  color: var(--fg);
+  font-weight: 600;
+}
+
+.settings-content {
+  min-width: 0;
+}
+
+.settings-pane {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.pane-heading {
+  margin-bottom: 24px;
+}
+
+.pane-heading h2 {
+  margin: 0 0 6px;
+  font-size: 20px;
+  font-weight: 600;
+}
+
+.pane-heading .help {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+/* ---- Provider status ---- */
+
+.provider-status {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px;
+  margin-bottom: 20px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--subtle);
+  font-size: 13px;
+}
+
+.status-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+
+.status-dot[data-state="connected"] {
+  background: var(--success);
+}
+
+.status-dot[data-state="error"] {
+  background: var(--danger);
+}
+
+#provider-status-text {
+  flex: 1;
+  min-width: 0;
+  color: var(--muted);
+}
+
+/* ---- Summary mode radios ---- */
+
+.summary-mode-group {
+  margin: 24px 0;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.summary-mode-group legend {
+  padding: 0 6px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.radio-label {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 8px 0;
+  font-weight: 400;
+  cursor: pointer;
+}
+
+.radio-label input {
+  width: auto;
+  margin: 3px 0 0;
+}
+
+.radio-label .radio-hint {
+  display: block;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+/* ---- Structured priority rules editor ---- */
+
+.rules-group {
+  margin: 0 0 20px;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.rules-group legend {
+  padding: 0 6px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.rules-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.rules-list:empty::after {
+  content: "None yet.";
+  display: block;
+  color: var(--muted);
+  font-size: 13px;
+  padding: 4px 0;
+}
+
+.rule-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 6px 0;
+}
+
+.rule-row input,
+.rule-row select {
+  flex: 1;
+  min-width: 0;
+  width: auto;
+}
+
+.rule-row .rule-name {
+  flex: none;
+  min-width: 0;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.rules-add {
+  display: flex;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.rules-add input,
+.rules-add select {
+  flex: 1;
+  min-width: 0;
+  width: auto;
+}
+
+.advanced-json {
+  margin: 20px 0;
+}
+
+.advanced-json > summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.advanced-json > summary:hover {
+  color: var(--fg);
+}
+
+.advanced-json textarea {
+  margin-top: 10px;
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 12px;
+}
+
+/* ---- Cache & Data ---- */
+
+.data-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 12px;
+  margin: 0 0 16px;
+}
+
+.data-stats > div {
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.data-stats dt {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.data-stats dd {
+  margin: 2px 0 0;
+  font-size: 20px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.danger-zone {
+  margin: 20px 0;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.danger-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+  padding: 14px 16px;
+}
+
+.danger-row + .danger-row {
+  border-top: 1px solid var(--border);
+}
+
+.danger-row strong {
+  display: block;
+  font-size: 13px;
+}
+
+.danger-row .help {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.confirm-group {
+  display: flex;
+  gap: 8px;
+  flex-shrink: 0;
+  align-items: center;
+}
+
+button.danger {
+  background: var(--danger);
+  color: #fff;
+  border: 1px solid var(--danger);
+  border-radius: 6px;
+  padding: 6px 12px;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+button.danger:hover {
+  filter: brightness(1.08);
+}
+
+button.danger:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+@media (prefers-color-scheme: dark) {
+  button.danger {
+    color: #fff;
+  }
+}
+
+.io-actions {
+  margin-top: 12px;
+}
+
+@media (max-width: 720px) {
+  .settings-layout {
+    grid-template-columns: 1fr;
+    gap: 16px;
+  }
+
+  .settings-rail {
+    position: static;
+    flex-direction: row;
+    flex-wrap: wrap;
+    gap: 6px;
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 12px;
+  }
+
+  .danger-row {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+}
+
+/* ---- Popup: bookmarks-only surface ---- */
+
+html[data-popup] .settings-rail,
+html[data-popup] #pane-ai,
+html[data-popup] #pane-priority,
+html[data-popup] #pane-data {
+  display: none !important;
+}
+
+html[data-popup] .settings-layout {
+  display: block;
 }

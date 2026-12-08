@@ -57,6 +57,11 @@ async function openManager(popup = false) {
   return manager;
 }
 
+async function openPane(manager, pane) {
+  await manager.locator(`.rail-link[data-pane="${pane}"]`).click();
+  await eventually(async () => manager.locator(`#pane-${pane}`).isVisible(), `The ${pane} pane did not open`);
+}
+
 async function openNewFilter() {
   await page.getByRole("button", { name: "Customize filters", exact: true }).click();
   await page.getByRole("button", { name: "Create new filter", exact: true }).click();
@@ -182,6 +187,10 @@ before(async () => {
         return;
       }
       const number = Number(url.searchParams.get("after")?.replace("page-", "") || 1);
+      if (number === 1 && routeState.failFirst) {
+        await route.fulfill({ status: 500, contentType: "text/html", body: "Try later" });
+        return;
+      }
       if (number > 1 && routeState.delay) await new Promise((resolve) => setTimeout(resolve, routeState.delay));
       if (number === 2 && routeState.failSecond) {
         await route.fulfill({ status: 429, contentType: "text/html", body: "Try later" });
@@ -250,6 +259,9 @@ beforeEach(async () => {
     chrome.permissions.request = async () => true;
     globalThis.fetch = async (input, options = {}) => {
       const url = String(input);
+      if (url === chrome.runtime.getURL("priority-config.local.json")) {
+        return Response.json(globalThis.gnsTestAI.localPriorityRules || {});
+      }
       if (!/^(?:http:\/\/127\.0\.0\.1:(11434|1234|8000)|https:\/\/api\.githubcopilot\.com)\//.test(url)) {
         return globalThis.gnsOriginalFetch(input, options);
       }
@@ -1032,14 +1044,192 @@ test("reuses a recent inbox search across page loads until Refresh or it goes st
   assert.equal(pageFetches(), fetched * 2, "Refresh should search every page again");
 
   await worker.evaluate(async () => {
-    const values = await chrome.storage.session.get(null);
-    for (const value of Object.values(values)) value.checkedAt -= 11 * 60 * 1000;
-    await chrome.storage.session.set(values);
+    const values = await chrome.storage.local.get(null);
+    for (const value of Object.values(values)) if (value && typeof value.checkedAt === "number") value.checkedAt -= 3.5 * 60 * 60 * 1000;
+    await chrome.storage.local.set(values);
   });
   await page.reload();
   await page.locator("[data-gns-panel]").waitFor();
   await complete();
   assert.equal(pageFetches(), fetched * 3, "A stale cached search should be refreshed");
+  assert.deepEqual(pageErrors, []);
+});
+
+test("shares one cached inbox scan across views and persists it in chrome.storage.local", async () => {
+  routeState.rows = [{ href: "/acme/console/issues/301", title: "A subscribed thread", unread: true, reason: "mention", participants: ["ada"], dateTime: new Date().toISOString() }];
+  routeState.next = null;
+  await seed();
+  await openFilter();
+  await complete();
+  const inboxRequests = () => routeState.requests.filter((request) => new URL(request.url).pathname === "/notifications").length;
+  assert.equal(inboxRequests(), 1, "The scan should read the inbox once");
+  const record = await worker.evaluate(async (prefix) => {
+    const values = await chrome.storage.local.get(null);
+    const entry = Object.entries(values).find(([key]) => key.startsWith(prefix));
+    return entry && entry[1];
+  }, storeApi.SCAN_CACHE_PREFIX);
+  assert.ok(record && Array.isArray(record.items) && Number.isFinite(record.checkedAt),
+    "The scan cache should persist in chrome.storage.local");
+  assert.equal(typeof record.commentTimes, "object", "Comment times should persist with the scan cache");
+  assert.equal(typeof record.authors, "object");
+  await page.goto("https://github.com/notifications#priority");
+  await page.locator("[data-gns-panel='priority']").waitFor();
+  await complete();
+  assert.equal(inboxRequests(), 1, "Switching to Priority should reuse the cached scan");
+  assert.deepEqual(await page.locator(".gns-result-title").allTextContents(), ["A subscribed thread"]);
+  await page.locator("[data-gns-today-filter]").click();
+  await page.locator("[data-gns-panel='today']").waitFor();
+  await complete();
+  assert.equal(inboxRequests(), 1, "Switching to Today should reuse the cached scan");
+  assert.deepEqual(pageErrors, []);
+});
+
+test("Priority notices page-1 updates in the background and applies them only when asked", async () => {
+  const nowIso = new Date().toISOString();
+  const rows = [
+    { href: "/acme/console/issues/401", title: "Baseline mention", unread: true, reason: "mention", participants: ["ada"], dateTime: nowIso },
+    { href: "/acme/console/issues/402", title: "Baseline assignment", unread: true, reason: "assign", participants: ["sam"], dateTime: nowIso }
+  ];
+  routeState.rows = rows;
+  routeState.next = null;
+  await seed();
+  await openFilter();
+  await complete();
+  await worker.evaluate(async (prefix) => {
+    const values = await chrome.storage.local.get(null);
+    const key = Object.keys(values).find((name) => name.startsWith(prefix));
+    values[key].deltaCheckedAt = Date.now() - 16 * 60 * 1000;
+    await chrome.storage.local.set({ [key]: values[key] });
+  }, storeApi.SCAN_CACHE_PREFIX);
+  routeState.rows = [...rows, { href: "/acme/console/issues/403", title: "Fresh update while reading", unread: true, reason: "mention", participants: ["ada"], dateTime: nowIso }];
+  await page.goto("https://github.com/notifications#priority");
+  await page.locator("[data-gns-panel='priority']").waitFor();
+  await complete();
+  const chip = page.locator(".gns-updates-chip");
+  await eventually(async () => await chip.isVisible(), "The updates chip did not appear");
+  assert.equal(await chip.textContent(), "1 update · Apply");
+  assert.equal((await page.locator(".gns-result-title").allTextContents()).includes("Fresh update while reading"), false,
+    "The visible list must not move before Apply");
+  await chip.click();
+  await eventually(async () => (await page.locator(".gns-result-title").allTextContents()).includes("Fresh update while reading"),
+    "Apply did not re-rank the Priority list");
+  assert.equal(await chip.isVisible(), false, "The chip clears after Apply");
+  assert.deepEqual(pageErrors, []);
+});
+
+test("a failed background delta check leaves the cached Priority view untouched", async () => {
+  routeState.rows = [{ href: "/acme/console/issues/501", title: "A cached priority item", unread: true, reason: "mention", participants: ["ada"], dateTime: new Date().toISOString() }];
+  routeState.next = null;
+  await seed();
+  await openFilter();
+  await complete();
+  await worker.evaluate(async (prefix) => {
+    const values = await chrome.storage.local.get(null);
+    const key = Object.keys(values).find((name) => name.startsWith(prefix));
+    values[key].deltaCheckedAt = Date.now() - 16 * 60 * 1000;
+    await chrome.storage.local.set({ [key]: values[key] });
+  }, storeApi.SCAN_CACHE_PREFIX);
+  routeState.failFirst = true;
+  await page.goto("https://github.com/notifications#priority");
+  await page.locator("[data-gns-panel='priority']").waitFor();
+  await complete();
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.deepEqual(await page.locator(".gns-result-title").allTextContents(), ["A cached priority item"]);
+  assert.equal(await page.locator(".gns-updates-chip").isVisible(), false);
+  assert.deepEqual(pageErrors, []);
+});
+
+test("preserves each view's snapshot when switching between Today, Priority, and Subscriptions", async () => {
+  const nowIso = new Date().toISOString();
+  routeState.rows = [{ href: "/acme/console/issues/601", title: "Pinned priority item", unread: true, reason: "mention", participants: ["ada"], dateTime: nowIso }];
+  routeState.next = null;
+  await seed();
+  await openFilter();
+  await complete();
+  const readSnapshots = () => worker.evaluate(async (prefix) => {
+    const values = await chrome.storage.local.get(null);
+    const entry = Object.entries(values).find(([key]) => key.startsWith(prefix));
+    return entry && entry[1] && typeof entry[1].snapshots === "object" ? entry[1].snapshots : {};
+  }, storeApi.SCAN_CACHE_PREFIX);
+  await page.goto("https://github.com/notifications#priority");
+  await page.locator("[data-gns-panel='priority']").waitFor();
+  await complete();
+  const afterPriority = await readSnapshots();
+  assert.ok(afterPriority.priority?.order?.length, "Priority should lock and save its snapshot");
+  await page.goto("https://github.com/notifications#today");
+  await page.locator("[data-gns-panel='today']").waitFor();
+  await complete();
+  const afterToday = await readSnapshots();
+  assert.ok(afterToday.priority?.order?.length, "Saving Today's snapshot must not wipe Priority's");
+  assert.ok(afterToday.today?.order?.length, "Today should lock and save its own snapshot");
+  assert.equal(afterToday.subscriptions, undefined, "Subscriptions mode must not lock or save a snapshot");
+  await page.goto("https://github.com/notifications#priority");
+  await page.locator("[data-gns-panel='priority']").waitFor();
+  await complete();
+  assert.deepEqual(await page.locator(".gns-result-title").allTextContents(), ["Pinned priority item"]);
+  assert.deepEqual(pageErrors, []);
+});
+
+test("backs off after a failed delta check instead of retrying on every re-render", async () => {
+  routeState.rows = [{ href: "/acme/console/issues/701", title: "A cached priority item", unread: true, reason: "mention", participants: ["ada"], dateTime: new Date().toISOString() }];
+  routeState.next = null;
+  await seed();
+  await openFilter();
+  await complete();
+  await worker.evaluate(async (prefix) => {
+    const values = await chrome.storage.local.get(null);
+    const key = Object.keys(values).find((name) => name.startsWith(prefix));
+    values[key].deltaCheckedAt = Date.now() - 16 * 60 * 1000;
+    await chrome.storage.local.set({ [key]: values[key] });
+  }, storeApi.SCAN_CACHE_PREFIX);
+  routeState.failFirst = true;
+  const inboxRequests = () => routeState.requests.filter((request) => new URL(request.url).pathname === "/notifications").length;
+  const baseline = inboxRequests();
+  await page.goto("https://github.com/notifications#priority");
+  await page.locator("[data-gns-panel='priority']").waitFor();
+  await complete();
+  await eventually(async () => inboxRequests() > baseline, "The delta check did not run");
+  const attemptsAfterFailure = inboxRequests();
+  // Re-render the same view; a failed check must stay inside its backoff window.
+  await page.evaluate(() => window.dispatchEvent(new HashChangeEvent("hashchange")));
+  await new Promise((resolve) => setTimeout(resolve, 700));
+  assert.equal(inboxRequests(), attemptsAfterFailure, "A failed delta check must not retry on every re-render");
+  assert.deepEqual(pageErrors, []);
+});
+
+test("counts an item updated across two delta polls only once", async () => {
+  const nowIso = new Date().toISOString();
+  const baseline = { href: "/acme/console/issues/801", title: "Baseline mention", unread: true, reason: "mention", participants: ["ada"], dateTime: nowIso };
+  routeState.rows = [baseline];
+  routeState.next = null;
+  await seed();
+  await openFilter();
+  await complete();
+  const ageDelta = () => worker.evaluate(async (prefix) => {
+    const values = await chrome.storage.local.get(null);
+    const key = Object.keys(values).find((name) => name.startsWith(prefix));
+    values[key].deltaCheckedAt = Date.now() - 16 * 60 * 1000;
+    await chrome.storage.local.set({ [key]: values[key] });
+  }, storeApi.SCAN_CACHE_PREFIX);
+  await ageDelta();
+  routeState.rows = [{ ...baseline, dateTime: new Date(Date.now() + 60 * 1000).toISOString() }];
+  await page.goto("https://github.com/notifications#priority");
+  await page.locator("[data-gns-panel='priority']").waitFor();
+  await complete();
+  const chip = page.locator(".gns-updates-chip");
+  await eventually(async () => await chip.isVisible(), "The first delta poll did not flag the update");
+  assert.equal(await chip.textContent(), "1 update · Apply");
+  // A second poll sees the same item updated again; it must not be double-counted.
+  await ageDelta();
+  routeState.rows = [{ ...baseline, dateTime: new Date(Date.now() + 120 * 1000).toISOString() }];
+  await page.goto("https://github.com/notifications#subscriptions");
+  await page.locator("[data-gns-panel='subscriptions']").waitFor();
+  await complete();
+  await page.goto("https://github.com/notifications#priority");
+  await page.locator("[data-gns-panel='priority']").waitFor();
+  await complete();
+  await eventually(async () => await chip.isVisible(), "The second delta poll did not flag the update");
+  assert.equal(await chip.textContent(), "1 update · Apply", "One item updated twice must count once");
   assert.deepEqual(pageErrors, []);
 });
 
@@ -1136,6 +1326,7 @@ test("local summaries stay off until configured and requested", async () => {
 test("configures a local model and saves summaries without storing full source comments", async () => {
   await seed();
   const manager = await openManager();
+  await openPane(manager, "ai");
   await manager.locator("#summary-server").selectOption("ollama");
   await manager.getByRole("button", { name: "Connect to local server", exact: true }).click();
   await eventually(async () => manager.locator("#save-summary-settings").isEnabled(), "Local model discovery did not finish");
@@ -1245,6 +1436,7 @@ test("exact comment previews ignore edit-form and new-comment preview panes", as
 test("LM Studio setup selects its own local endpoint and never silently switches providers", async () => {
   await seed();
   const manager = await openManager();
+  await openPane(manager, "ai");
   await manager.locator("#summary-server").selectOption("lmstudio");
   await manager.locator("#connect-models").click();
   await eventually(async () => manager.locator("#save-summary-settings").isEnabled(), "LM Studio models did not load");
@@ -1269,6 +1461,7 @@ test("LM Studio setup selects its own local endpoint and never silently switches
 test("Splash is the setup default and saved provider choices are preserved", async () => {
   await seed();
   const manager = await openManager();
+  await openPane(manager, "ai");
   assert.equal(await manager.locator("#summary-server").inputValue(), "splash");
   await manager.locator("#connect-models").click();
   await eventually(async () => manager.locator("#save-summary-settings").isEnabled(), "Splash models did not load");
@@ -1291,6 +1484,7 @@ test("Splash is the setup default and saved provider choices are preserved", asy
 test("Local MLX selection survives control updates instead of resetting to Ollama", async () => {
   await seed();
   const manager = await openManager();
+  await openPane(manager, "ai");
   await manager.locator("#summary-server").selectOption("mlx");
   assert.equal(await manager.locator("#summary-server").inputValue(), "mlx");
   assert.equal(await manager.locator("#summary-model").inputValue(), "");
@@ -1391,10 +1585,79 @@ test("automatic summaries run in parallel within the context window across tabs 
   await eventually(async () => (await other.locator(".gns-ai-summary[data-state='done']").count()) === 4, "Second tab summaries did not finish");
   assert.ok((await aiState()).peak >= 2, "Expected parallel inference within the model context window");
   const manager = await openManager();
+  await openPane(manager, "ai");
   await manager.getByRole("button", { name: "Turn off summaries", exact: true }).click();
   await eventually(async () => (await page.locator(".gns-ai-summary:visible").count()) === 0, "Disabling summaries did not update the inbox");
   assert.equal(await other.locator(".gns-ai-summary:visible").count(), 0);
   assert.equal(await page.locator(".gns-result").count(), 4);
+});
+
+test("Highest-priority app issues outrank a regular 100-point issue in Priority and Today", async () => {
+  const appQuery = new URLSearchParams({ query: "author:app/example-app" });
+  const appIssue = {
+    href: "/acme/console/issues/401", title: "Issue opened by the app", reason: "team-mention",
+    participants: ["recent-commenter"], dateTime: "2026-08-01T00:00:00Z"
+  };
+  const regularIssue = {
+    href: "/acme/console/issues/402", title: "Urgent human issue", reason: "assign", unread: true,
+    participants: ["lead-mgr", "example-app[bot]"], dateTime: new Date().toISOString()
+  };
+  const appPr = { ...appIssue, href: "/acme/console/pull/403", title: "PR opened by the app" };
+  const appRequests = () => routeState.requests.filter((request) =>
+    new URL(request.url).searchParams.get("query") === appQuery.get("query")).length;
+  await aiState({ localPriorityRules: { highestPriorityApps: ["example-app"] } });
+  await seed(["acme/console#402"]);
+  await worker.evaluate(async (key) => chrome.storage.local.set({
+    [key]: { contacts: { "lead-mgr": { points: 30, tier: 1, role: "Manager" } } }
+  }), core.PRIORITY_RULES_STORAGE_KEY);
+  routeState.notificationPages = {
+    "": { rows: [regularIssue, appIssue, appPr], next: null },
+    [`?${appQuery}`]: { rows: [appPr], next: "?after=app-page-2" },
+    [`?after=app-page-2&${appQuery}`]: { rows: [appIssue], next: null }
+  };
+
+  const manager = await openManager();
+  const rulesField = manager.locator("#priority-rules-json");
+  await eventually(async () => (await rulesField.inputValue()).includes("example-app"), "Local app rule missing from settings");
+  const displayedRules = JSON.parse(await rulesField.inputValue());
+  assert.deepEqual(displayedRules.highestPriorityApps, ["example-app"]);
+  assert.equal(displayedRules.contacts["lead-mgr"].points, 30);
+  await manager.close();
+
+  await page.goto("https://github.com/notifications#priority");
+  await complete();
+  assert.deepEqual(await page.locator(".gns-result-title").allTextContents(), [appIssue.title, regularIssue.title]);
+  assert.deepEqual(await page.locator(".gns-priority-badge").allTextContents(), ["P1 · 100", "P1 · 100"]);
+  assert.match(await page.locator(".gns-priority-badge").first().getAttribute("title"), /opened by GitHub App example-app/);
+  assert.equal(await page.locator("[data-gns-sweep='team-mention']").isVisible(), true);
+  assert.equal(await page.locator("[data-gns-sweep='team-mention']").textContent(), "Team mentioned (1)");
+  assert.equal(appRequests(), 2);
+
+  await page.goto("https://github.com/notifications#today");
+  await complete();
+  assert.deepEqual(await page.locator(".gns-result-title").allTextContents(), [appIssue.title, regularIssue.title]);
+  assert.equal(appRequests(), 2, "Today reuses the app-authored Priority snapshot");
+});
+
+test("Structured highest-priority app editor stays in sync with the advanced JSON", async () => {
+  const manager = await openManager();
+  await openPane(manager, "priority");
+  const rulesField = manager.locator("#priority-rules-json");
+  await manager.locator("#new-app-slug").fill("Example-App");
+  await manager.locator("#add-app").click();
+  await eventually(async () => (await rulesField.inputValue()).includes("example-app"), "Added app missing from advanced JSON");
+  assert.deepEqual(await manager.locator("#apps-list .rule-name").allTextContents(), ["example-app"]);
+  assert.match(await manager.locator("#priority-rules-status").textContent(), /Added example-app/);
+  await manager.locator("#new-app-slug").fill("bad slug!");
+  await manager.locator("#add-app").click();
+  await eventually(async () => (await manager.locator("#priority-rules-error").isVisible()), "Invalid slug accepted");
+  await manager.locator("#new-app-slug").fill("example-app");
+  await manager.locator("#add-app").click();
+  assert.match(await manager.locator("#priority-rules-error").textContent(), /already on the list/);
+  await manager.locator("#apps-list button[data-app='example-app']").click();
+  await eventually(async () => !(await rulesField.inputValue()).includes("example-app"), "Removed app still in advanced JSON");
+  assert.equal(await manager.locator("#apps-list .rule-row").count(), 0);
+  await manager.close();
 });
 
 test("Priority filter ranks notifications by direct ask, organizational hierarchy, and recency and sweeps noise in one click", async () => {
@@ -1560,6 +1823,7 @@ test("restores unread state via /notifications/beta/unmark after summarizing an 
 test("lets people edit, save, and reset the Today's P1s style instructions", async () => {
   await enableSummaries(false);
   const manager = await openManager();
+  await openPane(manager, "ai");
   const field = manager.locator("#briefing-instructions");
   const state = manager.locator("#briefing-style-state");
   await eventually(async () => (await field.inputValue()) === summaries.DEFAULT_BRIEFING_INSTRUCTIONS, "Default prompt did not load");
@@ -1606,6 +1870,7 @@ test("supports two-slot hybrid routing (local Splash for row summaries + GitHub 
   routeState.next = null;
 
   const manager = await openManager();
+  await openPane(manager, "ai");
   // Slot 1: Keep row summaries on $0 local Splash
   assert.equal(await manager.locator("#summary-server").inputValue(), "splash");
   await manager.locator("#connect-models").click();
@@ -1613,13 +1878,14 @@ test("supports two-slot hybrid routing (local Splash for row summaries + GitHub 
   await manager.locator("#summary-manual-only").check();
 
   // Slot 2: Route Today's Executive Briefing to GitHub Copilot (claude-opus-5.5)
+  await manager.locator("#briefing-override-toggle").check();
   await manager.locator("#briefing-server").selectOption("copilot");
   await manager.locator("#briefing-api-key").fill("gho_copilot_test_token");
   await manager.locator("#connect-briefing-models").click();
   await eventually(async () => (await manager.locator("#briefing-model").inputValue()) === "copilot:auto", "GitHub Copilot briefing model did not connect");
   await manager.locator("#briefing-model").selectOption("copilot:claude-opus-5.5");
   await manager.locator("#save-summary-settings").click();
-  await eventually(async () => (await manager.locator("#summary-status").textContent()).includes("Manual row clicks only is on"), "Hybrid settings did not save");
+  await eventually(async () => (await manager.locator("#summary-status").textContent()).includes("Per-row only is on"), "Hybrid settings did not save");
 
   // On Inbox, bulk "Summarize comments" is hidden by manualOnly, while individual row "Summarize" remains available
   await page.goto("https://github.com/notifications");
@@ -1752,6 +2018,7 @@ test("unreadable AI settings do not break filtering and can be reset without los
   await eventually(async () => (await page.locator(".gns-summary-note").getAttribute("data-failed")) === "true", "Settings error was not shown");
   assert.equal(await page.locator(".gns-result").count(), 4);
   const manager = await openManager();
+  await openPane(manager, "ai");
   await manager.getByRole("button", { name: "Reset AI settings", exact: true }).click();
   await eventually(async () => (await page.locator(".gns-summary-note").getAttribute("data-failed")) === "false", "Reset did not recover summary settings");
   assert.equal(await page.locator(".gns-result").count(), 4);
@@ -1788,6 +2055,7 @@ test("shows local AI summaries and settings without narrow or dark layout overfl
   await page.screenshot({ path: path.join(resultsPath, "summaries-dark.png"), fullPage: true });
   const manager = await openManager();
   await manager.setViewportSize({ width: 390, height: 844 });
+  await openPane(manager, "ai");
   await manager.locator("#connect-models").click();
   await eventually(async () => manager.locator("#save-summary-settings").isEnabled(), "Model settings did not become ready");
   assert.equal(await manager.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
@@ -2049,7 +2317,9 @@ test("clearing saved summaries stops in-flight work and does not restart automat
   await openFilter();
   await eventually(async () => (await aiState()).active === 1, "Inference did not start");
   const manager = await openManager();
+  await openPane(manager, "data");
   await manager.locator("#clear-summary-cache").click();
+  await manager.locator("#confirm-clear-summary-cache").click();
   await eventually(async () => (await manager.locator("#local-data-status").textContent()).startsWith("Saved summaries cleared"), "Cache clear did not finish");
   await page.waitForTimeout(1100);
   assert.equal(await page.locator(".gns-ai-summary[data-state='done']").count(), 0);
@@ -2092,7 +2362,9 @@ test("corrupt local review state has its own recoverable error and does not inva
   assert.match(await page.locator(".gns-local-error").textContent(), /Reset caught-up state/);
   assert.equal(await page.locator(".gns-error").isVisible(), false);
   const manager = await openManager();
+  await openPane(manager, "data");
   await manager.locator("#clear-review-state").click();
+  await manager.locator("#confirm-clear-review-state").click();
   await eventually(async () => await page.locator(".gns-caught-up").isEnabled(), "Reset did not recover local review state");
   assert.equal(await page.locator(".gns-local-error").isVisible(), false);
   assert.equal(await page.locator(".gns-result").count(), 1);
@@ -2222,5 +2494,144 @@ test("renders readable desktop, narrow, dark, and popup layouts", async () => {
   await popup.setViewportSize({ width: 420, height: 650 });
   assert.equal(await popup.locator("html").getAttribute("data-popup"), "");
   await popup.screenshot({ path: path.join(resultsPath, "manager-popup.png"), fullPage: true });
+  assert.deepEqual(pageErrors, []);
+});
+
+test("settings rail navigates four panes and legacy hashes route to the right section", async () => {
+  await seed();
+  const manager = await openManager();
+  assert.equal(await manager.locator("#pane-subscriptions").isVisible(), true);
+  assert.equal(await manager.locator("#pane-ai").isVisible(), false);
+  assert.equal(await manager.locator("#pane-priority").isVisible(), false);
+  assert.equal(await manager.locator("#pane-data").isVisible(), false);
+  await manager.locator('.rail-link[data-pane="ai"]').click();
+  await eventually(async () => await manager.locator("#pane-ai").isVisible(), "AI pane did not open");
+  assert.equal(await manager.locator("#pane-subscriptions").isVisible(), false);
+  assert.match(await manager.locator('.rail-link[data-pane="ai"]').getAttribute("class"), /is-active/);
+  assert.equal(await manager.locator('.rail-link[data-pane="ai"]').getAttribute("aria-current"), "page");
+  await manager.locator('.rail-link[data-pane="priority"]').click();
+  await eventually(async () => await manager.locator("#pane-priority").isVisible(), "Priority pane did not open");
+  await manager.locator('.rail-link[data-pane="data"]').click();
+  await eventually(async () => await manager.locator("#pane-data").isVisible(), "Data pane did not open");
+  await manager.locator('.rail-link[data-pane="subscriptions"]').click();
+  await eventually(async () => await manager.locator("#pane-subscriptions").isVisible(), "Subscriptions pane did not reopen");
+  await manager.goto(`chrome-extension://${extensionId}/manager.html#summaries`);
+  await eventually(async () => await manager.locator("#pane-ai").isVisible(), "Legacy #summaries hash did not route to AI");
+  await manager.goto(`chrome-extension://${extensionId}/manager.html#briefing-style`);
+  await eventually(async () => await manager.locator("#pane-ai").isVisible(), "Briefing hash did not route to AI");
+  await eventually(async () => await manager.locator("#briefing-style").evaluate((node) => node.open), "Briefing hash did not open the prompt editor");
+  assert.deepEqual(pageErrors, []);
+});
+
+test("model dropdowns show clean display names while saving exact internal IDs", async () => {
+  await seed();
+  const manager = await openManager();
+  await openPane(manager, "ai");
+  await manager.locator("#summary-server").selectOption("splash");
+  await manager.locator("#connect-models").click();
+  await eventually(async () => (await manager.locator("#summary-model").inputValue()) === "splash:mlx-community/Qwen3.8-27B-4bit", "Splash model did not connect");
+  const label = await manager.locator('#summary-model option[value="splash:mlx-community/Qwen3.8-27B-4bit"]').textContent();
+  assert.equal(label, "mlx-community/Qwen3.8-27B-4bit");
+  await manager.locator("#save-summary-settings").click();
+  await eventually(async () => (await manager.locator("#summary-status").textContent()).startsWith("Saved"), "Splash settings were not saved");
+  assert.match(await manager.locator("#provider-status-text").textContent(), /^Configured — Splash · mlx-community\/Qwen3\.8-27B-4bit$/);
+  await manager.locator("#refresh-provider-status").click();
+  await eventually(async () => (await manager.locator("#provider-status-text").textContent()).startsWith("Connected —"), "Provider test did not report Connected");
+  await manager.reload();
+  await eventually(async () => await manager.locator("#add-button").isEnabled(), "Manager did not reload");
+  await openPane(manager, "ai");
+  const saved = await worker.evaluate(async (key) => chrome.storage.local.get(key), summaries.STORAGE_KEY);
+  assert.equal(saved[summaries.STORAGE_KEY].model, "splash:mlx-community/Qwen3.8-27B-4bit");
+  assert.deepEqual(pageErrors, []);
+});
+
+test("summary mode radios save the three shapes and thinking mode persists across reloads", async () => {
+  await seed();
+  const manager = await openManager();
+  await openPane(manager, "ai");
+  await manager.locator("#summary-server").selectOption("ollama");
+  await manager.locator("#connect-models").click();
+  await eventually(async () => await manager.locator("#save-summary-settings").isEnabled(), "Local model discovery did not finish");
+  await manager.locator("#summary-manual-only").check();
+  await manager.locator("#save-summary-settings").click();
+  await eventually(async () => (await manager.locator("#summary-status").textContent()).includes("Per-row only is on"), "Per-row save did not finish");
+  let saved = await worker.evaluate(async (key) => chrome.storage.local.get(key), summaries.STORAGE_KEY);
+  assert.deepEqual(saved[summaries.STORAGE_KEY], { model: "gemma4:12b-it-qat", automatic: false, manualOnly: true });
+  await manager.locator("#summary-ondemand").check();
+  await manager.locator("#summary-thinking").selectOption("high");
+  await manager.locator("#save-summary-settings").click();
+  await eventually(async () => (await manager.locator("#summary-status").textContent()).includes("Use Summarize comments"), "On-demand save did not finish");
+  saved = await worker.evaluate(async (key) => chrome.storage.local.get(key), summaries.STORAGE_KEY);
+  assert.deepEqual(saved[summaries.STORAGE_KEY], { model: "gemma4:12b-it-qat", automatic: false, thinkingMode: "high" });
+  await manager.reload();
+  await eventually(async () => await manager.locator("#add-button").isEnabled(), "Manager did not reload");
+  await openPane(manager, "ai");
+  assert.equal(await manager.locator("#summary-ondemand").isChecked(), true);
+  assert.equal(await manager.locator("#summary-thinking").inputValue(), "high");
+  await manager.locator("#summary-thinking").selectOption("off");
+  await manager.locator("#summary-automatic").check();
+  await manager.locator("#save-summary-settings").click();
+  await eventually(async () => (await manager.locator("#summary-status").textContent()).includes("summarized when you open"), "Automatic save did not finish");
+  saved = await worker.evaluate(async (key) => chrome.storage.local.get(key), summaries.STORAGE_KEY);
+  assert.deepEqual(saved[summaries.STORAGE_KEY], { model: "gemma4:12b-it-qat", automatic: true });
+  assert.deepEqual(pageErrors, []);
+});
+
+test("structured priority rules add, remove, and stay synced with the advanced JSON editor", async () => {
+  await seed();
+  const manager = await openManager();
+  await openPane(manager, "priority");
+  await manager.locator("#new-contact-username").fill("octocat");
+  await manager.locator("#new-contact-tier").selectOption("1");
+  await manager.locator("#add-contact").click();
+  await eventually(async () => (await manager.locator("#key-people-list .rule-row").count()) === 1, "Contact row did not render");
+  assert.match(await manager.locator("#key-people-list .rule-name").first().textContent(), /octocat/);
+  let rules = JSON.parse(await manager.locator("#priority-rules-json").inputValue());
+  assert.equal(rules.contacts.octocat.points, 30);
+  assert.equal(rules.contacts.octocat.tier, 1);
+  await manager.locator("#new-contact-username").fill("Bad Name!");
+  await manager.locator("#add-contact").click();
+  await manager.locator("#priority-rules-error").waitFor({ state: "visible" });
+  assert.match(await manager.locator("#priority-rules-error").textContent(), /valid GitHub username/);
+  await manager.locator("#new-core-repo").fill("acme/console");
+  await manager.locator("#add-core-repo").click();
+  await eventually(async () => (await manager.locator("#core-repos-list .rule-row").count()) === 1, "Core repo row did not render");
+  await manager.locator("#key-people-list button[data-login='octocat']").click();
+  await eventually(async () => (await manager.locator("#key-people-list .rule-row").count()) === 0, "Contact removal did not update the list");
+  await manager.locator("#save-priority-rules").click();
+  await eventually(async () => (await manager.locator("#priority-rules-status").textContent()).includes("Saved"), "Priority rules did not save");
+  const stored = await worker.evaluate(async (key) => chrome.storage.local.get(key), core.PRIORITY_RULES_STORAGE_KEY);
+  assert.deepEqual(stored[core.PRIORITY_RULES_STORAGE_KEY], { contacts: {}, coreRepos: ["acme/console"], adjacentRepos: [], highestPriorityApps: [] });
+  assert.deepEqual(pageErrors, []);
+});
+
+test("destructive data resets require confirmation and Cancel restores the trigger", async () => {
+  await seed();
+  const manager = await openManager();
+  await openPane(manager, "data");
+  await manager.locator("#clear-summary-cache").click();
+  assert.equal(await manager.locator("#clear-summary-cache").isVisible(), false);
+  assert.equal(await manager.locator("#confirm-clear-summary-cache").isVisible(), true);
+  assert.equal(await manager.locator("#cancel-clear-summary-cache").isVisible(), true);
+  await manager.locator("#cancel-clear-summary-cache").click();
+  assert.equal(await manager.locator("#clear-summary-cache").isVisible(), true);
+  assert.equal(await manager.locator("#confirm-clear-summary-cache").isVisible(), false);
+  assert.equal((await aiState()).calls.filter((call) => call.url.endsWith("/api/chat")).length, 0, "Cancel must not clear anything");
+  assert.deepEqual(pageErrors, []);
+});
+
+test("slim popup keeps only subscriptions and hides the heavy settings panes", async () => {
+  await seed();
+  const popup = await openManager(true);
+  assert.equal(await popup.locator("html").getAttribute("data-popup"), "");
+  assert.equal(await popup.locator("#pane-subscriptions").isVisible(), true);
+  assert.equal(await popup.locator(".settings-rail").isVisible(), false);
+  assert.equal(await popup.locator("#pane-ai").isVisible(), false);
+  assert.equal(await popup.locator("#pane-priority").isVisible(), false);
+  assert.equal(await popup.locator("#pane-data").isVisible(), false);
+  assert.equal(await popup.locator("#open-manager").isVisible(), true);
+  await popup.setViewportSize({ width: 420, height: 640 });
+  const overflow = await popup.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+  assert.ok(overflow <= 0, `Popup has horizontal overflow at 420px: ${overflow}px`);
   assert.deepEqual(pageErrors, []);
 });
