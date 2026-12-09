@@ -331,8 +331,18 @@ test("local-state actions enforce the sender boundary, account, and subscription
     { id: "someone-else" }, { frameId: 2 }, { url: "https://evil.test/notifications" },
     { url: "chrome-extension://test-extension/manager.html" }
   ]) assert.equal((await h.send(message, sender)).ok, false);
+  for (const sender of [
+    { id: "someone-else" }, { frameId: 2 }, { url: "https://evil.test/notifications" },
+    { url: "https://github.com/acme/console/issues/42" }
+  ]) {
+    assert.equal((await h.send({ type: "gns:clear-local-data", kind: "summaries" }, sender)).ok, false);
+    assert.equal((await h.send({ type: "gns:clear-local-data", kind: "reviews" }, sender)).ok, false);
+  }
   assert.equal((await h.send({ ...message, viewer: "" })).ok, false);
-  assert.equal((await h.send({ type: "gns:clear-local-data", kind: "summaries" })).ok, false);
+  assert.equal((await h.send({ type: "gns:clear-local-data", kind: "summaries" })).ok, true);
+  assert.equal((await h.send({ type: "gns:clear-local-data", kind: "reviews" })).ok, false);
+  assert.equal((await h.send({ type: "gns:clear-local-data", kind: "reviews" },
+    { url: "chrome-extension://test-extension/manager.html" })).ok, true);
   assert.equal((await h.send(message)).ok, true);
   assert.equal((await h.store.listReviews("you")).size, 1);
   h.state.subscribed = false;

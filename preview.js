@@ -11,7 +11,52 @@
   // the .comment-body/.markdown-body classes and contains the placeholder "Nothing to preview".
   const COMPOSER_PREVIEW_SELECTOR = ".js-preview-body, .js-preview-panel, .preview-content";
   const PLACEHOLDER_TEXT = /^(?:nothing to preview|loading preview(?:…|\.{3})?)$/i;
+  const AUTH_WALL_ERROR = "GitHub is asking you to sign in or complete SSO. Open the item, sign in, then retry.";
+  const AUTH_WALL_SELECTOR = [
+    "form[action='/session']",
+    "form[action='/login']",
+    "#login_field",
+    ".auth-form",
+    ".session-authentication",
+    "[data-testid='login-form']",
+    "form[action*='/sso']",
+    "form[action*='/saml']",
+    ".org-sso-panel",
+    ".org-sso",
+    "[data-sso-modal]"
+  ].join(", ");
+  const AUTH_TITLE_OR_HEADING_RE = /\b(?:single sign-on|sign in to github|sign in to your account|authenticate your account)\b/i;
+  const AUTH_MAIN_TEXT_RE = /\b(?:single sign-on|sign in to github|sign in to your account|continue with sso|sign in with passkey|sign in to view|authenticate to view|verify your identity)\b/i;
   const LIMIT = 12000;
+
+  function hasExplicitAuthWall(document) {
+    return Boolean(document?.querySelector?.(AUTH_WALL_SELECTOR));
+  }
+
+  // Called when no real discussion or comment content is present so legitimate
+  // threads that merely discuss sign-in or SSO are never rejected.
+  function isAuthWall(document, mainText = "") {
+    if (hasExplicitAuthWall(document)) return true;
+    if (document?.querySelector?.("a[href*='/sso?']")) return true;
+    const titleText = typeof document?.title === "string" && document.title ?
+      document.title : (document?.querySelector?.("title")?.textContent || "");
+    const headingText = document?.querySelector?.("h1")?.textContent || "";
+    if (AUTH_TITLE_OR_HEADING_RE.test(titleText) || AUTH_TITLE_OR_HEADING_RE.test(headingText)) return true;
+    const text = mainText || document?.querySelector?.("main, [role='main']")?.textContent || "";
+    if (text && AUTH_MAIN_TEXT_RE.test(text)) return true;
+    const userLoginMeta = document?.querySelector?.("meta[name='user-login']");
+    if (userLoginMeta && !(userLoginMeta.getAttribute?.("content") || "").trim() &&
+        /\b(?:sign in|log in|single sign-on|sso|passkey)\b/i.test(`${titleText}\n${headingText}\n${text}`)) {
+      return true;
+    }
+    return false;
+  }
+
+  function assertSignedInPage(document) {
+    if (hasExplicitAuthWall(document)) {
+      throw new Error(AUTH_WALL_ERROR);
+    }
+  }
 
   function isComposerPreview(node) {
     return Boolean(node.closest?.(COMPOSER_PREVIEW_SELECTOR));
@@ -217,6 +262,7 @@
   }
 
   function readFallbackContent(document, target) {
+    assertSignedInPage(document);
     const targetDigits = /(\d+)$/.exec(target?.id || "")?.[1] || "";
     const { comments, descriptions } = extractEmbeddedEntries(document);
     if (targetDigits) {
@@ -303,11 +349,17 @@
     }
 
     const mainNode = document.querySelector?.("main, [role='main']");
+    if (isAuthWall(document, mainNode?.textContent || "")) {
+      throw new Error(AUTH_WALL_ERROR);
+    }
     if (mainNode) {
       const clone = mainNode.cloneNode(true);
       clone.querySelectorAll?.(".gh-header, h1, nav, header").forEach((node) => node.remove());
       const mainText = cleanBodyNode(clone) || cleanBodyNode(mainNode);
       if (mainText) {
+        if (isAuthWall(document, mainText)) {
+          throw new Error(AUTH_WALL_ERROR);
+        }
         const authorNode = mainNode.querySelector?.("a.author, [data-testid='comment-author'], .author");
         const timeNode = mainNode.querySelector?.("relative-time[datetime], time[datetime]");
         const rawDate = timeNode?.getAttribute?.("datetime") || "";
@@ -322,9 +374,7 @@
   }
 
   function readComment(document, target, { allowFallback = false } = {}) {
-    if (document.querySelector("form[action='/session'] input[type='password'], #login_field")) {
-      throw new Error("GitHub is asking you to sign in. Open the item, sign in, then retry the preview.");
-    }
+    assertSignedInPage(document);
     const stateInfo = extractStateInfo(document);
     const anchor = target?.id && target.id !== "thread" ? (
       document.getElementById(target.id) ||
@@ -353,7 +403,15 @@
         };
       }
     }
-    if (!allowFallback) return null;
+    if (!allowFallback) {
+      const { comments, descriptions } = extractEmbeddedEntries(document);
+      const hasBodies = typeof document.querySelectorAll === "function" &&
+        contentBodies([...document.querySelectorAll(BODY_SELECTOR)]).some((node) => cleanBodyNode(node));
+      if (!comments.length && !descriptions.length && !hasBodies && isAuthWall(document)) {
+        throw new Error(AUTH_WALL_ERROR);
+      }
+      return null;
+    }
     const fallback = readFallbackContent(document, target);
     return fallback ? { ...fallback, ...stateInfo } : fallback;
   }
@@ -386,5 +444,5 @@
     return readComment(parse(html), target, { allowFallback });
   }
 
-  return { readComment, load, cleanMarkdown };
+  return { readComment, load, cleanMarkdown, isAuthWall, assertSignedInPage };
 });

@@ -21,6 +21,8 @@
   // removes them as well.
   const SCAN_CACHE_PREFIX = "scan-cache:v1:";
   const QUIET_CACHE_PREFIX = "quiet-cache:v1:";
+  const TODAY_BRIEFING_PREFIX = "today-briefing:v2:";
+  const LEGACY_TODAY_BRIEFING_PREFIX = "today-briefing:v1:";
   const CACHE_LIMIT = 200;
   const CACHE_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 
@@ -424,7 +426,12 @@
       const values = await area.get(null);
       const keys = Object.keys(values).filter((key) => key.startsWith(prefix));
       if (kind === "summaries") {
-        keys.push(...Object.keys(values).filter((key) => key.startsWith(SCAN_CACHE_PREFIX) || key.startsWith(QUIET_CACHE_PREFIX)));
+        keys.push(...Object.keys(values).filter((key) =>
+          key.startsWith(SCAN_CACHE_PREFIX) ||
+          key.startsWith(QUIET_CACHE_PREFIX) ||
+          key.startsWith(TODAY_BRIEFING_PREFIX) ||
+          key.startsWith(LEGACY_TODAY_BRIEFING_PREFIX)
+        ));
       }
       if (keys.length) await area.remove(keys);
       await area.set({ [marker]: crypto.randomUUID() });
@@ -471,6 +478,6 @@
     createStore, readDetails, isSubscriptionChange, isDetailsChange, isFilterChange, isPriorityRulesChange, isSummaryChange, isReviewChange, isCacheChange,
     activityToken, validateActivity, sourceFingerprint, reviewKey, cacheKey,
     REVIEW_PREFIX, CACHE_PREFIX, DETAILS_PREFIX, DETAILS_RECHECK_MS, CACHE_RESET_KEY, REVIEW_RESET_KEY, CACHE_LIMIT, CACHE_AGE_MS,
-    SCAN_CACHE_PREFIX, QUIET_CACHE_PREFIX
+    SCAN_CACHE_PREFIX, QUIET_CACHE_PREFIX, TODAY_BRIEFING_PREFIX, LEGACY_TODAY_BRIEFING_PREFIX
   };
 });

@@ -50,7 +50,10 @@ async function writeState(action) {
 
 async function localAction(message, page, senderUrl = "") {
   if (message.type === "gns:clear-local-data") {
-    if (page !== "manager" || !["summaries", "reviews"].includes(message.kind)) {
+    const allowedPage = message.kind === "summaries" ?
+      (page === "manager" || page === "notifications") :
+      page === "manager";
+    if (!["summaries", "reviews"].includes(message.kind) || !allowedPage) {
       throw new Error("Use AI settings to clear saved summaries or caught-up state.");
     }
     if (message.kind === "summaries") {

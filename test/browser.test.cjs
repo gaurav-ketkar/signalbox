@@ -2635,3 +2635,115 @@ test("slim popup keeps only subscriptions and hides the heavy settings panes", a
   assert.ok(overflow <= 0, `Popup has horizontal overflow at 420px: ${overflow}px`);
   assert.deepEqual(pageErrors, []);
 });
+
+test("SSO and sign-in modal responses are never summarized and retry cleanly after signing in", async () => {
+  routeState.rows = [fixture.pages[0][2]];
+  routeState.next = null;
+  routeState.previewHtml = `<!doctype html><html><head><title>Single sign-on · GitHub</title></head><body>
+    <main><div class="org-sso-panel"><h1>Single sign-on to acme</h1>
+      <p>Authenticate your account by logging into acme's single sign-on provider.</p>
+      <form action="/orgs/acme/sso" method="post"><button type="submit">Continue</button></form>
+    </div></main>
+  </body></html>`;
+  await seed([fixture.subscriptions[1]]);
+  await enableSummaries(false);
+  await openFilter();
+  await complete();
+
+  await page.getByRole("button", { name: "Summarize comments", exact: true }).click();
+  await eventually(
+    async () => (await page.locator(".gns-ai-summary").getAttribute("data-state")) === "error",
+    "SSO modal response did not surface an error state"
+  );
+  assert.match(await page.locator(".gns-ai-status").textContent(), /sign in or complete SSO/i);
+  assert.equal(await page.locator(".gns-ai-text").textContent(), "");
+  assert.equal((await aiState()).calls.filter((call) => call.url.endsWith("/api/chat")).length, 0,
+    "AI model must never be called on an SSO modal page");
+  let values = await worker.evaluate(() => chrome.storage.local.get(null));
+  assert.equal(Object.keys(values).filter((key) => key.startsWith(storeApi.CACHE_PREFIX)).length, 0,
+    "SSO modal error must never be cached as a summary");
+
+  // User completes SSO and retries: fresh comment HTML is fetched and summarized.
+  routeState.previewHtml = fixture.commentPage({ body: "@you please verify the hotfix before we ship." });
+  await page.getByRole("button", { name: "Summarize comments", exact: true }).click();
+  await summarized(1);
+  assert.equal(await page.locator(".gns-ai-summary").getAttribute("data-state"), "done");
+  const chatCalls = (await aiState()).calls.filter((call) => call.url.endsWith("/api/chat"));
+  assert.equal(chatCalls.length, 1);
+  assert.match(JSON.stringify(chatCalls[0].body), /verify the hotfix/);
+  assert.doesNotMatch(JSON.stringify(chatCalls[0].body), /Single sign-on to acme/);
+  values = await worker.evaluate(() => chrome.storage.local.get(null));
+  assert.equal(Object.keys(values).filter((key) => key.startsWith(storeApi.CACHE_PREFIX)).length, 1);
+  assert.deepEqual(pageErrors, []);
+});
+
+test("clearing generated summaries from AI settings and the notifications menu resets stale sources and regenerates cleanly", async () => {
+  routeState.rows = [fixture.pages[0][2]];
+  routeState.next = null;
+  routeState.previewHtml = fixture.commentPage({ body: "@you initial stale comment payload." });
+  await seed([fixture.subscriptions[1]]);
+  await enableSummaries(false);
+  await openFilter();
+  await complete();
+
+  await page.getByRole("button", { name: "Summarize comments", exact: true }).click();
+  await summarized(1);
+  let chatCalls = (await aiState()).calls.filter((call) => call.url.endsWith("/api/chat"));
+  assert.equal(chatCalls.length, 1);
+  assert.match(JSON.stringify(chatCalls[0].body), /initial stale comment payload/);
+
+  // Seed Today's briefing entries alongside the cached item summary.
+  await worker.evaluate(async ([v2Prefix, v1Prefix]) => {
+    await chrome.storage.local.set({
+      [`${v2Prefix}you:gemma4:12b-it-qat`]: { key: "k", briefing: { headline: "Stale briefing" } },
+      [`${v1Prefix}you:gemma4:12b-it-qat`]: { key: "legacy", briefing: { headline: "Legacy briefing" } }
+    });
+  }, [storeApi.TODAY_BRIEFING_PREFIX, storeApi.LEGACY_TODAY_BRIEFING_PREFIX]);
+
+  // 1. Clear generated summaries in one click from Settings -> AI & Summaries.
+  routeState.previewHtml = fixture.commentPage({ body: "@you refreshed comment after AI settings clear." });
+  const manager = await openManager();
+  await openPane(manager, "ai");
+  await manager.locator("#ai-clear-summaries").click();
+  await eventually(
+    async () => (await manager.locator("#summary-status").textContent()).includes("Cleared generated summaries"),
+    "AI settings clear did not report completion"
+  );
+  let values = await worker.evaluate(() => chrome.storage.local.get(null));
+  assert.equal(Object.keys(values).filter((key) => key.startsWith(storeApi.CACHE_PREFIX)).length, 0);
+  assert.equal(Object.keys(values).filter((key) => key.startsWith(storeApi.TODAY_BRIEFING_PREFIX)).length, 0);
+  assert.equal(Object.keys(values).filter((key) => key.startsWith(storeApi.LEGACY_TODAY_BRIEFING_PREFIX)).length, 0);
+  assert.deepEqual(values[summaries.STORAGE_KEY], { model: "gemma4:12b-it-qat", automatic: false });
+  assert.equal(Object.keys(values).filter((key) => key.startsWith(core.STORAGE_PREFIX)).length, 1);
+
+  await page.bringToFront();
+  await eventually(
+    async () => (await page.locator(".gns-ai-summary").getAttribute("data-state")) === "stopped",
+    "Notification row did not reset after clearing summaries in AI settings"
+  );
+  await page.getByRole("button", { name: "Summarize comments", exact: true }).click();
+  await summarized(1);
+  chatCalls = (await aiState()).calls.filter((call) => call.url.endsWith("/api/chat"));
+  assert.equal(chatCalls.length, 2);
+  assert.match(JSON.stringify(chatCalls[1].body), /refreshed comment after AI settings clear/);
+  assert.doesNotMatch(JSON.stringify(chatCalls[1].body), /initial stale comment payload/);
+
+  // 2. Clear summaries directly from the GitHub Notifications ... menu and regenerate again.
+  routeState.previewHtml = fixture.commentPage({ body: "@you regenerated comment after menu clear." });
+  await openMenu();
+  await page.locator(".gns-clear-summaries").click();
+  await eventually(
+    async () => (await page.locator(".gns-ai-summary").getAttribute("data-state")) === "stopped",
+    "Notification row did not reset after clicking Clear summaries in menu"
+  );
+  values = await worker.evaluate(() => chrome.storage.local.get(null));
+  assert.equal(Object.keys(values).filter((key) => key.startsWith(storeApi.CACHE_PREFIX)).length, 0);
+
+  await page.getByRole("button", { name: "Summarize comments", exact: true }).click();
+  await summarized(1);
+  chatCalls = (await aiState()).calls.filter((call) => call.url.endsWith("/api/chat"));
+  assert.equal(chatCalls.length, 3);
+  assert.match(JSON.stringify(chatCalls[2].body), /regenerated comment after menu clear/);
+  assert.doesNotMatch(JSON.stringify(chatCalls[2].body), /refreshed comment after AI settings clear/);
+  assert.deepEqual(pageErrors, []);
+});

@@ -29,8 +29,8 @@
   const QUIET_CACHE_PREFIX = storeApi.QUIET_CACHE_PREFIX || "quiet-cache:v1:";
   const QUIET_PARALLEL = 3;
   const QUIET_STATES = { open: "Open", closed: "Closed", merged: "Merged", draft: "Draft" };
-  const TODAY_BRIEFING_PREFIX = "today-briefing:v2:";
-  const LEGACY_TODAY_BRIEFING_PREFIX = "today-briefing:v1:";
+  const TODAY_BRIEFING_PREFIX = storeApi.TODAY_BRIEFING_PREFIX || "today-briefing:v2:";
+  const LEGACY_TODAY_BRIEFING_PREFIX = storeApi.LEGACY_TODAY_BRIEFING_PREFIX || "today-briefing:v1:";
   const BRIEFING_GROUPS = [
     { response: "needs_response", label: "Needs your response" },
     { response: "unclear", label: "Unclear asks" },
@@ -667,6 +667,29 @@
   async function openSummarySettings(section = "") {
     const result = await chrome.runtime.sendMessage({ type: "gns:open-summary-settings", ...(section ? { section } : {}) });
     if (!result?.ok) throw new Error(result?.error || "AI settings could not be opened. Use the extension's toolbar icon.");
+  }
+
+  async function clearGeneratedSummaries(current, triggerButton, closeMenu) {
+    if (!triggerButton || triggerButton.disabled) return;
+    triggerButton.disabled = true;
+    try {
+      await localAction({ type: "gns:clear-local-data", kind: "summaries" });
+      if (current && !current.isNative) current.localError = "";
+      if (closeMenu) closeMenu();
+    } catch (error) {
+      const message = errorText(error);
+      if (current && !current.isNative) {
+        current.localError = message;
+        if (view === current) renderView(current);
+      } else if (current?.summaryNote) {
+        setText(current.summaryNote, message);
+        current.summaryNote.dataset.failed = "true";
+      } else {
+        report(error);
+      }
+    } finally {
+      triggerButton.disabled = false;
+    }
   }
 
   async function loadSummarySettings() {
@@ -1349,6 +1372,9 @@
     summaryNote.setAttribute("role", "status");
     const summarize = button("Summarize", "gns-button gns-summarize", () => summaryPrimaryAction(view));
     const settings = button("AI settings", "gns-text-button gns-settings", openSummarySettings);
+    const clearSummaries = button("Clear summaries", "gns-text-button gns-clear-summaries",
+      (node) => clearGeneratedSummaries(view, node, () => setMenu(false)));
+    clearSummaries.title = "Clear cached summaries and Today's briefing so you can regenerate them";
     const manage = button("Manage list", "gns-text-button", openManager);
     const reviewNote = element("p", "gns-review-note");
     const showCaughtUp = button("Show caught up (0)", "gns-text-button", () => {
@@ -1391,7 +1417,7 @@
     const unidentified = element("p", "gns-footnote gns-unidentified");
     unidentified.hidden = true;
     menuPanel.append(
-      menuSection("Summaries", summaryNote, settings),
+      menuSection("Summaries", summaryNote, settings, clearSummaries),
       menuSection("List", reviewNote, showCaughtUp, manage),
       menuSection("Search", status, unidentified),
       menuSection("", note)
@@ -1529,6 +1555,9 @@
     summaryNote.setAttribute("role", "status");
     const summarize = button("Summarize", "gns-button gns-summarize", () => summaryPrimaryAction(nativeView));
     const settings = button("AI settings", "gns-text-button gns-settings", openSummarySettings);
+    const clearSummaries = button("Clear summaries", "gns-text-button gns-clear-summaries",
+      (node) => clearGeneratedSummaries(nativeView, node, () => setMenu(false)));
+    clearSummaries.title = "Clear cached summaries and Today's briefing so you can regenerate them";
 
     const note = element("p", "gns-footnote",
       "Loading or rechecking comments may mark notifications read. AI summarizes the linked comment or issue context; check the original before acting.");
@@ -1556,7 +1585,7 @@
     document.addEventListener("click", (event) => {
       if (!menuPanel.hidden && !menuWrap.contains(event.target)) setMenu(false);
     }, { signal: listeners.signal });
-    menuPanel.append(menuSection("Summaries", summaryNote, settings), menuSection("", note));
+    menuPanel.append(menuSection("Summaries", summaryNote, settings, clearSummaries), menuSection("", note));
     menuWrap.append(menu, menuPanel);
     toolbar.append(live, summarize, menuWrap);
 
@@ -2394,6 +2423,7 @@
       const memKey = memorySummaryKey(current.viewer, summarySettings.model, item.key);
       if (reset) {
         memorySummaries.clear();
+        memoryBriefings.clear();
         checkedInThisTab.clear();
       } else if (!change.newValue) {
         if (memKey) memorySummaries.delete(memKey);
@@ -2407,6 +2437,19 @@
         ++cacheVersion;
         stopSummary();
         cached = null;
+        commentRequest?.controller.abort();
+        commentRequest = null;
+        summarySourceRequest?.controller.abort();
+        summarySourceRequest = null;
+        commentLoaded = false;
+        comment = null;
+        summarySourceLoaded = false;
+        summarySource = null;
+        if (reset && item.quietSource) delete item.quietSource;
+        details.open = false;
+        setText(text, "");
+        setText(metadata, "");
+        setText(status, "");
         clearSummary();
         phase = "stopped";
         setText(aiStatus, "Saved summary cleared. Summarize again when ready.");
@@ -2669,6 +2712,25 @@
     current.briefingMeta.hidden = true;
   }
 
+  function resetTodayBriefing(current) {
+    if (!current?.briefingCard) return;
+    current.briefingRequest?.abort();
+    current.briefingRequest = null;
+    current.briefingKey = "";
+    current.briefingResult = null;
+    current.briefingError = "";
+    hideTodayBriefingBody(current);
+    if (current.briefingWarning) {
+      current.briefingWarning.hidden = true;
+      setText(current.briefingWarning, "");
+    }
+    if (current.mode === "today") {
+      current.briefingStatus.hidden = false;
+      setText(current.briefingStatus, "Generated summaries cleared. Click Regenerate or Summarize when ready.");
+      current.briefingRegenerate.hidden = !summarySettings.model || !!summarySettingsError;
+    }
+  }
+
   function briefingItemNode(entry) {
     const li = element("li", "gns-today-item");
     const head = element("div", "gns-today-item-head");
@@ -2822,6 +2884,14 @@
       return;
     }
     if (waitingCount > 0 || startedAny) {
+      if (!force && !startedAny && current.summariesPaused &&
+          !p1Items.some((item) => current.commentTools.get(item.key)?.pending?.())) {
+        current.briefingStatus.hidden = false;
+        setText(current.briefingStatus, "Generated summaries cleared. Click Regenerate or Summarize when ready.");
+        if (!current.briefingResult) hideTodayBriefingBody(current);
+        current.briefingRegenerate.hidden = false;
+        return;
+      }
       const doneCount = p1Items.length - waitingCount;
       current.briefingStatus.hidden = false;
       setText(current.briefingStatus, `Reading P1 threads (${doneCount} of ${p1Items.length} summarized) before summarizing Today's P1s...`);
@@ -3801,12 +3871,28 @@
     }
     if (storeApi.isDetailsChange(changes, area)) noteStoredDetails(changes);
     if (storeApi.isSummaryChange(changes, area)) void loadSummarySettings();
+    const cacheReset = storeApi.isCacheChange(changes, area) && Object.hasOwn(changes, storeApi.CACHE_RESET_KEY);
+    if (cacheReset) {
+      memorySummaries.clear();
+      memoryBriefings.clear();
+      checkedInThisTab.clear();
+    }
     for (const current of [view, nativeView]) {
       if (!current) continue;
       if (storeApi.isReviewChange(changes, area)) void loadReviews(current);
       if (storeApi.isCacheChange(changes, area)) {
-        if (Object.hasOwn(changes, storeApi.CACHE_RESET_KEY)) stopSummaries(current);
+        if (cacheReset) {
+          stopSummaries(current);
+          current.responses?.clear();
+          current.kevScores?.clear();
+          current.contentSignals?.clear();
+          current.kevDone = false;
+          current.closeCallsStarted = false;
+          current.summaryCooldownUntil = 0;
+          resetTodayBriefing(current);
+        }
         for (const tools of current.commentTools.values()) tools.cacheChanged(changes);
+        if (cacheReset) renderSummaryControls(current);
       }
     }
   });

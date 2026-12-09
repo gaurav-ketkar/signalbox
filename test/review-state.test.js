@@ -138,9 +138,13 @@ test("clear and unsubscribe keep settings intact and remove only the requested l
   await store.saveCachedSummary(await record());
   area.values[api.SCAN_CACHE_PREFIX + "you"] = { checkedAt: Date.now(), items: [] };
   area.values[api.QUIET_CACHE_PREFIX + "you"] = { "acme/console#42": { fetchedAt: Date.now() } };
+  area.values[api.TODAY_BRIEFING_PREFIX + "you:" + source.model] = { key: "k", briefing: { headline: "Old" } };
+  area.values[api.LEGACY_TODAY_BRIEFING_PREFIX + "you:" + source.model] = { key: "old", briefing: { headline: "Legacy" } };
   await store.clearLocalData("summaries");
   assert.equal(area.values[api.SCAN_CACHE_PREFIX + "you"], undefined, "Clearing summaries should drop the scan cache");
   assert.equal(area.values[api.QUIET_CACHE_PREFIX + "you"], undefined, "Clearing summaries should drop the quiet cache");
+  assert.equal(area.values[api.TODAY_BRIEFING_PREFIX + "you:" + source.model], undefined, "Clearing summaries should drop Today briefings (v2)");
+  assert.equal(area.values[api.LEGACY_TODAY_BRIEFING_PREFIX + "you:" + source.model], undefined, "Clearing summaries should drop legacy Today briefings (v1)");
   assert.deepEqual(await store.localDataCounts(), { summaries: 0, reviews: 2 });
   assert.equal(typeof area.values[api.CACHE_RESET_KEY], "string");
   await store.saveCachedSummary(await record());

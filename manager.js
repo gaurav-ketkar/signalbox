@@ -827,6 +827,23 @@
       summaryControls();
     }
   });
+  byId("ai-clear-summaries")?.addEventListener("click", async () => {
+    const trigger = byId("ai-clear-summaries");
+    if (!trigger || trigger.disabled) return;
+    clearSummaryError();
+    byId("summary-status").textContent = "";
+    trigger.disabled = true;
+    try {
+      const result = await chrome.runtime.sendMessage({ type: "gns:clear-local-data", kind: "summaries" });
+      if (!result?.ok) throw new Error(result?.error || "Generated summaries could not be cleared. Reload the extension and retry.");
+      await loadLocalDataCounts();
+      byId("summary-status").textContent = "Cleared generated summaries. Return to GitHub Notifications and click Summarize to regenerate.";
+    } catch (error) {
+      summaryError(error);
+    } finally {
+      trigger.disabled = false;
+    }
+  });
   window.addEventListener("pagehide", () => summaryController.abort());
 
   function localDataError(error) {
