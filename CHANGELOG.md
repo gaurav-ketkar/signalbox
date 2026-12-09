@@ -7,6 +7,18 @@ This project adheres to [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Added
+- **Persistent per-view scan caching and Priority delta checks:** Inbox scans now persist in `chrome.storage.local` across browser restarts (full local day for **Today**, 3 hours for **Subscriptions**, and 6 hours for **Priority**). **Priority** also runs background Page-1 delta checks every 15 minutes and surfaces a non-jumping **`N update(s) · Apply`** chip so rows stay put while you read.
+- **Redesigned Settings page and slim toolbar popup:** Settings now use a left rail with dedicated **Subscriptions**, **AI & Summaries**, **Priority Rules**, and **Cache & Data** panes, live provider status, and structured editors for **Key people**, **Core & adjacent repositories**, and **Highest-priority GitHub Apps** synced with Advanced JSON. The toolbar popup now stays slim and focused on Subscriptions.
+- **Thinking / reasoning mode:** Choose **Off**, **Low**, **Medium**, or **High** reasoning effort for supported local and cloud providers.
+- **Highest-priority GitHub Apps (`highestPriorityApps`):** Pin notifications opened by selected GitHub Apps at the top of **Priority** and **Today**, configurable in Settings or `priority-config.local.json`.
+- **One-click clear generated summaries:** Added **Clear generated summaries** in **Settings → AI & Summaries** and **Clear summaries** in the GitHub Notifications **`⋯`** menu to clear cached item summaries and Today's briefing while keeping your subscriptions and model settings intact.
+
+### Fixed
+- **Provider detection and summary cache keys:** Fixed AI provider detection and error handling (eliminating spurious missing-provider/summarizer failures) and switched summary cache storage keys to hashed keys.
+- **Closed issues and merged pull requests:** State-only closures and merges no longer surface stale earlier asks as active requests.
+- **Sign-in and SAML/org SSO modal handling:** Signalbox now detects GitHub sign-in, passkey, and SAML/org SSO walls before scraping fallback content so auth modals are never summarized or cached, and clearing summaries fully resets in-memory comment sources and Today's briefing for clean regeneration.
+
 ---
 
 ## [1.10.0] - 2026-11-04
