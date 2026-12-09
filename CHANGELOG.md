@@ -7,6 +7,10 @@ This project adheres to [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+---
+
+## [1.11.0] - 2026-12-09
+
 ### Added
 - **Persistent per-view scan caching and Priority delta checks:** Inbox scans now persist in `chrome.storage.local` across browser restarts (full local day for **Today**, 3 hours for **Subscriptions**, and 6 hours for **Priority**). **Priority** also runs background Page-1 delta checks every 15 minutes and surfaces a non-jumping **`N update(s) · Apply`** chip so rows stay put while you read.
 - **Redesigned Settings page and slim toolbar popup:** Settings now use a left rail with dedicated **Subscriptions**, **AI & Summaries**, **Priority Rules**, and **Cache & Data** panes, live provider status, and structured editors for **Key people**, **Core & adjacent repositories**, and **Highest-priority GitHub Apps** synced with Advanced JSON. The toolbar popup now stays slim and focused on Subscriptions.
@@ -126,7 +130,8 @@ This project adheres to [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ![Signalbox v1.3.0 Native Filter View Summaries](docs/changelog/v1.3-native-summaries.png)
 
-[Unreleased]: https://github.com/gaurav-ketkar/signalbox/compare/v1.10.0...HEAD
+[Unreleased]: https://github.com/gaurav-ketkar/signalbox/compare/v1.11.0...HEAD
+[1.11.0]: https://github.com/gaurav-ketkar/signalbox/compare/v1.10.0...v1.11.0
 [1.10.0]: https://github.com/gaurav-ketkar/signalbox/compare/v1.9.1...v1.10.0
 [1.9.1]: https://github.com/gaurav-ketkar/signalbox/compare/v1.9.0...v1.9.1
 [1.9.0]: https://github.com/gaurav-ketkar/signalbox/compare/v1.8.0...v1.9.0
