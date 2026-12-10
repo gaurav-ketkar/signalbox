@@ -48,13 +48,21 @@ No build step required. Keep costs at **$0** with 100% local inference, or mix a
 3. *(Optional)* Under **Model for Today's P1s**, keep **"Same as row summaries model"** or pick a dedicated frontier model (e.g., `copilot:claude-opus-5.5` via `gh auth token`) just for the once-a-day summary. Open **Edit the Today's P1s prompt** to change its tone or focus.
 
 ### 2. Customize Priority Rules (Optional)
-Open the extension's **Manage list** page (`manager.html`) and edit **Priority filter rules**—or create a gitignored `priority-config.local.json` in the repo root:
+**Priority** and **Today** work out of the box with empty defaults. To weight your own team, repositories, and critical GitHub Apps, open **Manage list → Priority rules** (stored only in your Chrome profile)—or create a gitignored `priority-config.local.json` in a cloned repo root.
+
+**Set up with any AI agent:** See the **[AI Agent Setup Guide for Priority Rules](docs/PRIORITY_RULES_AGENT_GUIDE.md)**, or paste this prompt into GitHub Copilot, Claude, Cursor, or Codex:
+
+```text
+Follow https://github.com/gaurav-ketkar/signalbox/blob/main/docs/PRIORITY_RULES_AGENT_GUIDE.md to interview me and generate my Signalbox priority rules JSON.
+```
+
+Example JSON (paste into **Priority rules → Advanced JSON** and click **Save priority rules**):
 
 ```json
 {
   "contacts": {
-    "octocat": { "tier": "Leadership", "role": "VP Engineering", "points": 18 },
-    "hubot": { "tier": "Core peer", "role": "Staff Engineer", "points": 12 }
+    "octocat": { "tier": 1, "role": "VP Engineering", "points": 30 },
+    "hubot": { "tier": 2, "role": "Staff Engineer", "points": 22 }
   },
   "coreRepos": ["acme/platform", "acme/console"],
   "adjacentRepos": ["acme/docs"],
@@ -66,6 +74,7 @@ Open the extension's **Manage list** page (`manager.html`) and edit **Priority f
 
 ## Documentation & Development
 
+- **[AI Agent Setup Guide for Priority Rules](docs/PRIORITY_RULES_AGENT_GUIDE.md)** — Schema, scoring math, and step-by-step playbook for AI agents to generate your local priority rules.
 - **[Changelog & Visual Release History](CHANGELOG.md)** — Version history (`v1.11.0` $\rightarrow$ `v1.3.0`) with feature breakdowns and screenshots.
 - **[How Signalbox Works](docs/HOW_IT_WORKS.md)** — Deep dive into Priority scoring, Splash/MLX/Ollama/Cloud setup, multi-stage comment extraction, SHA-256 summary caching, local `Caught up` state, and privacy guarantees.
 - **[Contributing Guide](CONTRIBUTING.md)** — Design principles and privacy guardrails.
