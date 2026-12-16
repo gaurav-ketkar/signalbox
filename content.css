@@ -127,6 +127,24 @@
   flex: 0 0 auto;
 }
 
+.gns-sidebar-link[data-gns-today-filter] svg {
+  color: var(--gns-success);
+}
+
+.gns-sidebar-link[data-gns-priority-filter] svg {
+  color: var(--gns-accent);
+}
+
+.gns-sidebar-link[data-gns-filter] svg {
+  color: var(--gns-done);
+}
+
+.gns-sidebar-item:has(> [data-gns-filter]) {
+  margin-bottom: 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--gns-border);
+}
+
 .gns-count {
   margin-left: auto;
   padding: 0 6px;
@@ -698,6 +716,12 @@
   color: var(--gns-accent);
 }
 
+.gns-ai-summary[data-response="unclear"] .gns-ai-label {
+  border-color: var(--borderColor-attention-muted, var(--gns-attention));
+  background: var(--bgColor-attention-muted, rgba(154, 103, 0, 0.1));
+  color: var(--gns-attention);
+}
+
 .gns-ai-truncated-pill,
 .gns-ai-fallback-pill {
   display: inline-block;
@@ -842,6 +866,20 @@
 .gns-result:hover,
 .gns-result[data-expanded="true"] {
   background: var(--bgColor-muted, var(--gns-subtle));
+}
+
+.gns-result[data-sweeping="true"] {
+  opacity: 0;
+  transform: translateX(24px);
+  transition: opacity 180ms ease, transform 180ms ease;
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .gns-result[data-sweeping="true"] {
+    transform: none;
+    transition: none;
+  }
 }
 
 .gns-unread-dot {
@@ -1258,18 +1296,6 @@
   line-height: 20px;
 }
 
-.gns-today-pill {
-  display: inline-block;
-  padding: 0 7px;
-  border: 1px solid var(--gns-accent);
-  border-radius: 999px;
-  background: var(--gns-bg);
-  color: var(--gns-accent);
-  font-size: 11px;
-  font-weight: 600;
-  line-height: 18px;
-}
-
 .gns-today-actions {
   display: flex;
   align-items: center;
@@ -1300,12 +1326,23 @@
 
 .gns-today-groups {
   display: grid;
-  gap: 14px;
+  gap: 10px;
+}
+
+@container gns-inbox (min-width: 760px) {
+  .gns-today-groups {
+    grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+    align-items: start;
+  }
 }
 
 .gns-today-group {
   display: grid;
-  gap: 6px;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--gns-border);
+  border-radius: 6px;
+  background: var(--gns-bg);
 }
 
 .gns-today-group-label {
@@ -1332,6 +1369,10 @@
 }
 
 .gns-today-group-needs-response .gns-today-group-label {
+  color: var(--gns-accent);
+}
+
+.gns-today-group-unclear .gns-today-group-label {
   color: var(--gns-attention);
 }
 

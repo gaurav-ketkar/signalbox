@@ -456,6 +456,14 @@
     current.sweeping = true;
     current.sweepMessage = `Marking ${targets.length} ${targets.length === 1 ? "notification" : "notifications"} Read & Done...`;
     renderView(current);
+    const sweepingRows = [];
+    for (const item of targets) {
+      const row = current.rendered.get(item.key);
+      if (row && row.isConnected) {
+        row.dataset.sweeping = "true";
+        sweepingRows.push(row);
+      }
+    }
     try {
       const token = await resolveArchiveToken(allItems);
       const ids = targets.map((item) => item.notificationId).filter(Boolean);
@@ -495,6 +503,7 @@
         bucket === "stale-participating" ? "Stale participating" : "noisy";
       current.sweepMessage = `Swept ${targets.length} ${label} ${targets.length === 1 ? "notification" : "notifications"} (Read & Done).`;
     } catch (error) {
+      for (const row of sweepingRows) delete row.dataset.sweeping;
       current.localError = errorText(error);
     } finally {
       current.sweeping = false;
@@ -1098,7 +1107,7 @@
         todayLink.href = INBOX + core.TODAY_HASH;
         todayLink.dataset.gnsTodayFilter = "";
         todayLink.setAttribute("data-turbo", "false");
-        todayLink.title = "Today: your P1 notifications, summarized (Experimental)";
+        todayLink.title = "Today: your P1 notifications, summarized";
         todayLink.append(todayIcon(), element("span", "gns-today-filter-name", "Today"), element("span", "gns-count"));
         const todayLi = owned(element("li", "gns-sidebar-item"));
         todayLi.append(todayLink);
@@ -1466,8 +1475,7 @@
     const briefingHeading = element("h2", "gns-today-heading", "Today's P1s, summarized");
     briefingHeading.id = `gns-today-heading-${mode}`;
     briefingCard.setAttribute("aria-labelledby", briefingHeading.id);
-    const briefingPill = element("span", "gns-today-pill", "Experimental");
-    briefingTitleWrap.append(briefingHeading, briefingPill);
+    briefingTitleWrap.append(briefingHeading);
     const briefingActions = element("div", "gns-today-actions");
     const briefingEditStyle = button("Edit prompt", "gns-text-button gns-today-regenerate", async () => {
       try {
@@ -2626,6 +2634,10 @@
 
   const VISIBLE_PARTICIPANTS = 3;
 
+  function formatOrgSignal(orgMatch) {
+    return `@${orgMatch.username} · ${orgMatch.role}`;
+  }
+
   function rowSignals(item, current) {
     const isPriority = current?.mode === "priority" || current?.mode === "today";
     if (!isPriority && !item.repository && !item.reason && !item.participants.length) return null;
@@ -2636,6 +2648,11 @@
       badge.dataset.tier = priority.tier;
       badge.title = priority.breakdown;
       line.append(badge);
+      if (priority.orgMatch) {
+        const org = element("span", "gns-org-signal", formatOrgSignal(priority.orgMatch));
+        org.title = `Organizational hierarchy signal (+${priority.orgScore} pts)`;
+        line.append(org);
+      }
     }
     if (item.repository) {
       const repoPill = element("span", "gns-repo-pill", item.repository);
@@ -2646,14 +2663,6 @@
       const quiet = element("span", "gns-reason gns-quiet-pill", "latest activity");
       quiet.title = "No inbox notification for this saved item. Showing its latest comment.";
       line.append(quiet);
-    }
-    if (isPriority) {
-      const priority = computeItemPriority(current, item);
-      if (priority.orgMatch) {
-        const org = element("span", "gns-org-signal", `${priority.orgMatch.role}: @${priority.orgMatch.username}`);
-        org.title = `Organizational hierarchy signal (+${priority.orgScore} pts)`;
-        line.append(org);
-      }
     }
     if (item.reason) {
       const reason = element("span", "gns-reason", item.reason.replace(/[-_]+/g, " "));
@@ -3101,6 +3110,21 @@
           setText(badge, `${priority.tier} · ${priority.score}`);
           badge.dataset.tier = priority.tier;
           badge.title = priority.breakdown;
+        }
+        const existingOrg = node.querySelector(".gns-org-signal");
+        if (priority.orgMatch) {
+          const text = formatOrgSignal(priority.orgMatch);
+          const title = `Organizational hierarchy signal (+${priority.orgScore} pts)`;
+          if (existingOrg) {
+            setText(existingOrg, text);
+            existingOrg.title = title;
+          } else if (badge) {
+            const org = element("span", "gns-org-signal", text);
+            org.title = title;
+            badge.after(org);
+          }
+        } else if (existingOrg) {
+          existingOrg.remove();
         }
       }
       updatePin(node.querySelector("[data-gns-pin]"), item, true);
