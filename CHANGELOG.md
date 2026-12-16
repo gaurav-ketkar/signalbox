@@ -7,6 +7,17 @@ This project adheres to [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+### Added
+- **AI agent guide for personal priority rules:** New `docs/PRIORITY_RULES_AGENT_GUIDE.md` walks an AI coding agent through setting up your personal Signalbox priority rules, with README and agent-instruction links so asks like "set up my priority rules" land on the guide.
+- **Today briefing cards in multiple columns:** The Today briefing now lays its summary groups out in responsive columns on wide screens, with bordered card styling and accent colors for needs-response and unclear asks.
+
+### Changed
+- **Full follow-up context in AI summaries:** Summarizing an anchored notification now includes every reply posted after the linked comment — no 3-comment cap — labeled as follow-up replies and bounded by the 12,000-character source limit, so answers that arrived after your alert show up in the summary. Thread fallbacks likewise keep all comments that fit instead of only the last three. Cached summaries refresh automatically (summary format version 11).
+- **UI polish:** Accented Today/Priority/Inbox sidebar icons, a slide-out animation for swept rows (respecting reduced-motion), an `@user · role` organizational-signal badge, attention-styled "unclear" summary badge, and removed the "Experimental" pill from Today.
+
+### Fixed
+- **No more silently skipped rows when summarizing a view:** Rows are only marked checked once their summary actually finishes, clicking **Summarize** while a row is still checking its cached summary now summarizes it instead of skipping it, rate-limit (429) cooldowns automatically resume the queue when they expire, and a single item's GitHub 401/403 (private or SSO repository) no longer halts summarization for the rest of the queue.
+
 ---
 
 ## [1.11.0] - 2026-12-09
