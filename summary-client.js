@@ -52,9 +52,13 @@
         else if (response?.type === "result") finish(null, response.value);
         else {
           const error = new Error(response?.message || "The model returned an unreadable response. Retry the summary.");
-          // Preserve the HTTP status so the page can classify provider-wide
-          // auth failures instead of blaming a local server.
-          if (typeof response?.status === "number") error.status = response.status;
+          // Preserve the HTTP status and tag the error as a provider response so
+          // the page can classify provider-wide auth failures instead of
+          // blaming a local server or a single item's GitHub page.
+          if (typeof response?.status === "number") {
+            error.status = response.status;
+            error.provider = true;
+          }
           finish(error);
         }
       }

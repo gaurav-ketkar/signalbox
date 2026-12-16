@@ -261,6 +261,86 @@
     };
   }
 
+  function authorTag(entry) {
+    return entry?.author ? ` (@${entry.author.replace(/^@/, "")})` : "";
+  }
+
+  // Assemble labeled thread sections into a single text block. When the whole
+  // thread exceeds LIMIT, keep the first (linked/opening) section plus the most
+  // recent sections that still fit, and report truncation.
+  function assembleBounded(sections) {
+    const render = (list) => list.map((section) => `${section.label}${section.author}:\n${section.text}`).join("\n\n");
+    const full = render(sections);
+    if (sections.length <= 1 || full.length <= LIMIT) {
+      return { text: full.slice(0, LIMIT), truncated: full.length > LIMIT };
+    }
+    // Cap the opening section so the assembled text always fits within LIMIT,
+    // even when the linked or opening comment alone exceeds it.
+    const kept = [{ ...sections[0], text: sections[0].text.slice(0, LIMIT) }];
+    let used = kept[0].label.length + kept[0].author.length + kept[0].text.length;
+    for (let i = sections.length - 1; i >= 1; i--) {
+      const section = sections[i];
+      const cost = 4 + section.label.length + section.author.length + section.text.length;
+      if (used + cost > LIMIT) break;
+      kept.splice(1, 0, section);
+      used += cost;
+    }
+    const text = render(kept);
+    return { text: text.length > LIMIT ? text.slice(0, LIMIT) : text, truncated: true };
+  }
+
+  // The linked comment plus every follow-up reply posted after it, newest last.
+  function assembleThread(linked, followUps) {
+    const sections = [{ label: "Linked comment", author: authorTag(linked), text: linked.text }];
+    followUps.forEach((entry, index) => {
+      sections.push({
+        label: index === followUps.length - 1 ? "Latest reply" : "Follow-up reply",
+        author: authorTag(entry),
+        text: entry.text
+      });
+    });
+    return assembleBounded(sections);
+  }
+
+  // Parse one rendered comment body into { text, author, dateTime, node }.
+  function parseCommentBody(bodyNode) {
+    const text = cleanBodyNode(bodyNode);
+    if (!text) return null;
+    // Prefer a real comment container; the body itself is often a div, so generic matches start at its parent.
+    const wrapper = bodyNode.closest?.(".timeline-comment, .react-issue-comment, .js-timeline-item") ||
+      bodyNode.parentElement?.closest?.(".border-top, .Box, article, section, div") || bodyNode.parentElement;
+    const authorNode = wrapper?.querySelector?.("a.author, [data-testid='comment-header'] a[data-testid='avatar-link'], [data-testid='comment-author'], .author, span.text-bold");
+    const timeNode = wrapper?.querySelector?.("relative-time[datetime], time[datetime]");
+    const rawDate = timeNode?.getAttribute?.("datetime") || "";
+    return {
+      text,
+      author: core.cleanText(authorNode?.textContent || authorNode?.getAttribute?.("aria-label"), 100),
+      dateTime: Number.isFinite(Date.parse(rawDate)) ? rawDate : "",
+      node: bodyNode
+    };
+  }
+
+  // Comments rendered after the anchored comment, in page order, so the summary
+  // fallback can include replies that arrived after the notification.
+  function laterCommentEntries(document, anchor) {
+    if (typeof document.querySelectorAll !== "function" ||
+        typeof anchor?.compareDocumentPosition !== "function") return [];
+    const entries = [];
+    const seen = new Set();
+    for (const bodyNode of contentBodies([...document.querySelectorAll(BODY_SELECTOR)])) {
+      // Skip the linked comment's own body; it is reported separately.
+      if (anchor.contains?.(bodyNode)) continue;
+      const entry = parseCommentBody(bodyNode);
+      if (!entry) continue;
+      // 4 is DOCUMENT_POSITION_FOLLOWING: the body comes after the anchor in the page.
+      if (!(anchor.compareDocumentPosition(entry.node) & 4)) continue;
+      if (seen.has(entry.text)) continue;
+      seen.add(entry.text);
+      entries.push(entry);
+    }
+    return entries;
+  }
+
   function readFallbackContent(document, target) {
     assertSignedInPage(document);
     const targetDigits = /(\d+)$/.exec(target?.id || "")?.[1] || "";
@@ -272,8 +352,20 @@
         (entry.url && entry.url.endsWith(`-${targetDigits}`))
       );
       if (exact) {
+        // Replies posted after the linked comment belong in the summary so the
+        // model can see whether someone already answered the question.
+        const followUps = comments.slice(comments.indexOf(exact) + 1);
+        if (!followUps.length) {
+          return {
+            ...formatSlice(exact.text),
+            author: exact.author,
+            dateTime: exact.dateTime
+          };
+        }
+        const assembled = assembleThread(exact, followUps);
         return {
-          ...formatSlice(exact.text),
+          text: assembled.text,
+          truncated: assembled.truncated,
           author: exact.author,
           dateTime: exact.dateTime
         };
@@ -282,25 +374,24 @@
 
     if (descriptions.length || comments.length) {
       const opening = descriptions[0];
-      const recentComments = comments.slice(-3);
-      const mentionComments = comments.slice(0, -3).filter((entry) => /@[a-z\d-]+/i.test(entry.text)).slice(-2);
-      const selectedComments = [...mentionComments, ...recentComments];
+      const tail = comments.filter((entry) => !opening || entry.text !== opening.text);
       const sections = [];
       if (opening) {
-        const openingLabel = opening.author ? `Issue/PR description (@${opening.author.replace(/^@/, "")})` : "Issue/PR description";
-        sections.push(`${openingLabel}:\n${opening.text.slice(0, 3500)}`);
+        sections.push({ label: "Issue/PR description", author: authorTag(opening), text: opening.text.slice(0, 3500) });
       }
-      for (let i = 0; i < selectedComments.length; i++) {
-        const entry = selectedComments[i];
-        if (opening && selectedComments.length === 1 && entry.text === opening.text) continue;
-        const isLast = i === selectedComments.length - 1;
-        const label = isLast ? "Latest comment" : "Earlier comment";
-        const authorTag = entry.author ? ` (@${entry.author.replace(/^@/, "")})` : "";
-        sections.push(`${label}${authorTag}:\n${entry.text.slice(0, 3000)}`);
-      }
-      const chosen = selectedComments.at(-1) || opening;
+      tail.forEach((entry, index) => {
+        const isLast = index === tail.length - 1;
+        sections.push({
+          label: isLast ? "Latest comment" : "Earlier comment",
+          author: authorTag(entry),
+          text: entry.text.slice(0, 3000)
+        });
+      });
+      const chosen = tail.at(-1) || opening;
+      const assembled = assembleBounded(sections);
       return {
-        ...formatSlice(sections.join("\n\n") || chosen.text),
+        text: assembled.text || chosen.text,
+        truncated: assembled.truncated,
         author: chosen.author || opening?.author || "",
         dateTime: chosen.dateTime || opening?.dateTime || ""
       };
@@ -310,39 +401,36 @@
     const topBodies = contentBodies([...document.querySelectorAll(BODY_SELECTOR)]);
     const parsedBodies = [];
     for (const bodyNode of topBodies) {
-      const text = cleanBodyNode(bodyNode);
-      if (!text) continue;
-      // Prefer a real comment container; the body itself is often a div, so generic matches start at its parent.
-      const wrapper = bodyNode.closest?.(".timeline-comment, .react-issue-comment, .js-timeline-item") ||
-        bodyNode.parentElement?.closest?.(".border-top, .Box, article, section, div") || bodyNode.parentElement;
-      const authorNode = wrapper?.querySelector?.("a.author, [data-testid='comment-header'] a[data-testid='avatar-link'], [data-testid='comment-author'], .author, span.text-bold");
-      const timeNode = wrapper?.querySelector?.("relative-time[datetime], time[datetime]");
-      const rawDate = timeNode?.getAttribute?.("datetime") || "";
-      parsedBodies.push({
-        text,
-        author: core.cleanText(authorNode?.textContent || authorNode?.getAttribute?.("aria-label"), 100),
-        dateTime: Number.isFinite(Date.parse(rawDate)) ? rawDate : ""
-      });
+      const entry = parseCommentBody(bodyNode);
+      if (entry) parsedBodies.push(entry);
     }
     if (parsedBodies.length) {
       const first = parsedBodies[0];
-      const tail = parsedBodies.slice(1);
-      const recentTail = tail.slice(-3);
-      const mentionTail = tail.slice(0, -3).filter((entry) => /@[a-z\d-]+/i.test(entry.text)).slice(-2);
-      const selectedTail = [...mentionTail, ...recentTail];
-      const sections = [
-        first.author ? `Opening post (@${first.author.replace(/^@/, "")}):\n${first.text.slice(0, 3500)}` : `Opening post:\n${first.text.slice(0, 3500)}`
-      ];
-      for (let i = 0; i < selectedTail.length; i++) {
-        const entry = selectedTail[i];
-        if (entry.text === first.text) continue;
-        const label = i === selectedTail.length - 1 ? "Latest update" : "Earlier comment";
-        const authorTag = entry.author ? ` (@${entry.author.replace(/^@/, "")})` : "";
-        sections.push(`${label}${authorTag}:\n${entry.text.slice(0, 3000)}`);
-      }
+      const tail = parsedBodies.slice(1).filter((entry) => entry.text !== first.text);
+      const sections = [{
+        label: "Opening post",
+        author: authorTag(first),
+        text: first.text.slice(0, 3500)
+      }];
+      tail.forEach((entry, index) => {
+        sections.push({
+          label: index === tail.length - 1 ? "Latest update" : "Earlier comment",
+          author: authorTag(entry),
+          text: entry.text.slice(0, 3000)
+        });
+      });
       const last = parsedBodies.at(-1);
+      if (sections.length === 1) {
+        return {
+          ...formatSlice(last.text),
+          author: last.author || first.author,
+          dateTime: last.dateTime || first.dateTime
+        };
+      }
+      const assembled = assembleBounded(sections);
       return {
-        ...formatSlice(sections.length > 1 ? sections.join("\n\n") : last.text),
+        text: assembled.text,
+        truncated: assembled.truncated,
         author: last.author || first.author,
         dateTime: last.dateTime || first.dateTime
       };
@@ -395,10 +483,23 @@
         const author = container.querySelector("a.author, [data-testid='comment-header'] a[data-testid='avatar-link'], [data-testid='comment-author']");
         const time = container.querySelector("relative-time[datetime], time[datetime]");
         const dateTime = time?.getAttribute("datetime") || "";
-        return {
+        const linked = {
           ...formatSlice(text),
           author: core.cleanText(author?.textContent || author?.getAttribute("aria-label"), 100),
           dateTime: Number.isFinite(Date.parse(dateTime)) ? dateTime : "",
+          ...stateInfo
+        };
+        if (!allowFallback) return linked;
+        // The summary fallback also needs replies posted after the linked
+        // comment so the model can see whether the thread moved on.
+        const followUps = laterCommentEntries(document, anchor);
+        if (!followUps.length) return linked;
+        const assembled = assembleThread({ text: linked.text, author: linked.author }, followUps);
+        return {
+          text: assembled.text,
+          truncated: assembled.truncated,
+          author: linked.author,
+          dateTime: linked.dateTime,
           ...stateInfo
         };
       }

@@ -1351,6 +1351,16 @@ test("the prompt explains quotes, code, retractions, tasks, and teams", async ()
   }
 });
 
+test("the prompt explains how follow-up replies after the linked comment are summarized", async () => {
+  const http = fakeHttp([tags(), chat()]);
+  await summary.summarize(SOURCE, http);
+  const prompt = JSON.parse(http.calls[1].options.body).messages[0].content;
+  assert.match(prompt, /'Linked comment' section followed by 'Follow-up reply' or 'Latest reply' sections/);
+  assert.match(prompt, /explicitly mention who replied afterward/);
+  assert.match(prompt, /answered the ask, resolved it, or moved the thread forward/);
+  assert.match(prompt, /a later reply that already answers or withdraws the request means it is no longer awaiting the viewer/);
+});
+
 test("cloud fallback tries at most three models and stops immediately on auth failures", async () => {
   const cloudModels = (ids) => jsonResponse({
     data: ids.map((id) => ({ id, capabilities: { type: "chat", limits: { max_context_window_tokens: 200000 } } }))

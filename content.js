@@ -1526,7 +1526,7 @@
       emptyTitle, emptyText, add, state: scanner.createState(INBOX), items: new Map(),
       rendered: new Map(), controller: null, previewController: new AbortController(), commentTools: new Map(),
       authors: new Map(), appAuthors: new Map(), responses: new Map(), kevScores: new Map(), kevOffline: false, kevDone: false,
-      contentSignals: new Map(), commentTimes: new Map(), summaryCooldownUntil: 0,
+      contentSignals: new Map(), commentTimes: new Map(), summaryCooldownUntil: 0, summaryCooldownTimer: null,
       priorityOrder: null, prioritySnapshot: null, snapshotAt: 0,
       resort, updates, closeCallsStarted: false,
       briefingCard, briefingStatus, briefingWarning, briefingHeadline, briefingBody, briefingMeta, briefingRegenerate,
@@ -1605,6 +1605,7 @@
       contentSignals: new Map(),
       commentTimes: new Map(),
       summaryCooldownUntil: 0,
+      summaryCooldownTimer: null,
       kevOffline: false,
       summaryNote,
       summarize,
@@ -1642,7 +1643,7 @@
     if (current.summaryPending) return stopSummaries(current);
     current.summariesPaused = false;
     for (const tools of [...current.commentTools.values()].sort((left, right) => right.priority() - left.priority())) {
-      if (tools.canStart()) tools.startSummary();
+      tools.requestStart();
     }
   }
 
@@ -1800,12 +1801,40 @@
   // whole queue; a single item's own summarization error should not.
   function isProviderWideSummaryError(error) {
     if (!error) return false;
-    if (error.status === 401 || error.status === 403) return true;
+    // Only AI provider auth failures (tagged by summary-client) are provider-wide;
+    // one item's own GitHub page 401/403 (a private or SSO repo) must not stop
+    // the rest of the queue.
+    if (error.provider === true && (error.status === 401 || error.status === 403)) return true;
     // Provider-wide failures only: a per-row problem such as a missing exact
     // comment link must never stop the rest of the queue.
     return /Allow this extension to access|origin access|denied this extension|Could not reach|unreachable|is not running|Make sure (its|Ollama|the) server is running|API token|rejected the token|missing or invalid API token|model unavailable|model setting changed|settings changed|subscription or model changed/i.test(
       String(error.message || "")
     );
+  }
+
+  // After a provider rate-limit cooldown expires, resume the rows that were
+  // skipped during the wait instead of abandoning them for the rest of the
+  // tab session. One timer per view; cleaned up when the view tears down.
+  function scheduleCooldownResume(current) {
+    if (current.summaryCooldownTimer) return;
+    const wait = Math.max(0, (current.summaryCooldownUntil || 0) - Date.now()) + 250;
+    current.summaryCooldownTimer = setTimeout(() => {
+      current.summaryCooldownTimer = null;
+      if (current.summaryCooldownUntil && Date.now() < current.summaryCooldownUntil) {
+        // A newer failure extended the cooldown; wait for the latest deadline.
+        scheduleCooldownResume(current);
+        return;
+      }
+      current.summaryCooldownUntil = 0;
+      if (current.summariesPaused || (view !== current && nativeView !== current)) return;
+      for (const tools of [...current.commentTools.values()]) {
+        if (tools.canAutoStart()) tools.startSummary(true);
+      }
+    }, wait);
+    current.previewController.signal.addEventListener("abort", () => {
+      if (current.summaryCooldownTimer) clearTimeout(current.summaryCooldownTimer);
+      current.summaryCooldownTimer = null;
+    }, { once: true });
   }
 
   function commentTools(item, current) {
@@ -1837,6 +1866,7 @@
     let cached = null;
     let cacheVersion = 0;
     let automaticAttempted = false;
+    let startWhenReady = false;
     let responseListener = () => {};
     let stateListener = () => {};
     const retry = button("Retry preview", "gns-text-button", () => loadPreview());
@@ -1931,7 +1961,8 @@
           setText(status, "Rechecking the linked comment...");
         }
       }
-      if (exactTarget && commentLoaded && comment) return Promise.resolve(comment);
+      // Never short-circuit with the single exact comment: the summary source
+      // is fetched with allowFallback so it also carries follow-up replies.
       if (summarySourceLoaded && summarySource) return Promise.resolve(summarySource);
       // A quiet saved item was already fetched to find its latest comment.
       if (!refresh && item.quietSource) {
@@ -1958,10 +1989,6 @@
         };
         summarySource = resolved;
         summarySourceLoaded = true;
-        if (exactTarget && value) {
-          comment = value;
-          commentLoaded = true;
-        }
         return resolved;
       }).finally(() => {
         if (summarySourceRequest === request) summarySourceRequest = null;
@@ -2180,6 +2207,7 @@
         }
         cached = memRecord;
         automaticAttempted = true;
+        startWhenReady = false;
         checkedInThisTab.add(visitKey);
         clearSummary();
         showSummary(memRecord, false);
@@ -2216,6 +2244,7 @@
         setText(aiStatus, "");
         if (matchesActivity) {
           showSummary(record, false);
+          startWhenReady = false;
           if (current.isNative) {
             automaticAttempted = true;
             checkedInThisTab.add(visitKey);
@@ -2224,7 +2253,10 @@
           phase = "idle";
         }
         paintSummary();
-        if (allowAutomatic && summarySettings.automatic && !summarySettings.manualOnly && current.reviewsReady && !caughtUp(current, item) && !automaticAttempted) {
+        if (startWhenReady && !matchesActivity && !current.summariesPaused && !lifetime.signal.aborted) {
+          startWhenReady = false;
+          startSummary(false);
+        } else if (allowAutomatic && summarySettings.automatic && !summarySettings.manualOnly && current.reviewsReady && !caughtUp(current, item) && !automaticAttempted) {
           startSummary(true);
         }
       } catch (error) {
@@ -2233,6 +2265,10 @@
         clearSummary();
         setText(aiStatus, errorText(error));
         paintSummary();
+        if (startWhenReady && !current.summariesPaused && !lifetime.signal.aborted) {
+          startWhenReady = false;
+          startSummary(false);
+        }
       }
     }
 
@@ -2244,7 +2280,6 @@
           !current.reviewsReady || caughtUp(current, item) || automaticAttempted || checkedInThisTab.has(visitKey) ||
           (current.summaryCooldownUntil && Date.now() < current.summaryCooldownUntil))) return;
       automaticAttempted = true;
-      checkedInThisTab.add(visitKey);
       const recheck = phase === "done";
       const controller = new AbortController();
       const signal = AbortSignal.any([controller.signal, lifetime.signal, current.previewController.signal]);
@@ -2368,6 +2403,7 @@
           // single item's own failure must not abort the rest of the queue.
           if (/rate-limit|HTTP 429|too many requests/i.test(rawMessage)) {
             current.summaryCooldownUntil = Date.now() + 120000;
+            scheduleCooldownResume(current);
           }
           if (cached && current.viewer) {
             try {
@@ -2391,6 +2427,18 @@
         }
       } });
       scheduleSummaries(current);
+    }
+
+    // Summarize now, or as soon as a pending cache lookup finishes, so clicking
+    // Summarize never silently skips a row that is still checking its cache.
+    function requestStart() {
+      if (!target || caughtUp(current, item) || lifetime.signal.aborted) return;
+      if (!["loading", "queued", "running", "done", "unavailable"].includes(phase)) {
+        startWhenReady = false;
+        startSummary(false);
+      } else if (phase === "loading") {
+        startWhenReady = true;
+      }
     }
 
     function stopSummary(failedMessage = "") {
@@ -2474,7 +2522,7 @@
         stateListener = listener;
         listener(phase, ai.dataset.response || "");
       },
-      stopSummary, settingsChanged, cacheChanged,
+      stopSummary, settingsChanged, cacheChanged, requestStart,
       reviewChanged: () => {
         if (summarySettings.automatic) startSummary(true);
       },
@@ -3324,6 +3372,7 @@
               const rawMessage = String(error?.message || "");
               if (/rate-limit|HTTP 429|too many requests/i.test(rawMessage)) {
                 current.summaryCooldownUntil = Date.now() + 120000;
+                scheduleCooldownResume(current);
               }
             }
           }

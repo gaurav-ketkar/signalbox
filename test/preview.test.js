@@ -266,3 +266,156 @@ test("legitimate issues discussing SSO or sign-in are not rejected when real com
   assert.ok(extracted);
   assert.match(extracted.text, /SAML SSO redirect fix/);
 });
+
+function commentBodyNode(author, text) {
+  const wrapper = {
+    querySelector: (selector) => {
+      if (selector.includes("a.author")) return { textContent: author };
+      return null;
+    }
+  };
+  return {
+    textContent: text,
+    cloneNode: () => ({ textContent: text, querySelectorAll: () => [] }),
+    closest: (selector) => selector.includes(".timeline-comment") ? wrapper : null,
+    parentElement: wrapper,
+    contains: () => false,
+    querySelector: () => null,
+    querySelectorAll: () => []
+  };
+}
+
+test("the anchored DOM summary fallback includes every follow-up reply after the linked comment", () => {
+  const replies = [
+    ["sam", "First follow-up about the keyboard fix."],
+    ["maya", "Second follow-up with more context."],
+    ["leo", "Third follow-up with test results."],
+    ["zoe", "Fourth follow-up asking about rollout."],
+    ["finn", "Latest follow-up confirming the fix works."]
+  ];
+  const linkedText = "@you, could you review the keyboard fix? Focus now returns to the Save button.";
+  const nodes = [
+    commentBodyNode("sam", "An older comment from before the notification."),
+    commentBodyNode("ada", linkedText),
+    ...replies.map(([author, text]) => commentBodyNode(author, text))
+  ];
+  const linkedBody = nodes[1];
+  const anchor = {
+    textContent: linkedText,
+    cloneNode: () => ({ textContent: linkedText, querySelectorAll: () => [] }),
+    matches: (selector) => selector.includes(".timeline-comment"),
+    querySelector: (selector) => selector.includes("a.author") ? { textContent: "ada" } : null,
+    contains: (node) => node === linkedBody,
+    // DOCUMENT_POSITION_PRECEDING is 2 and DOCUMENT_POSITION_FOLLOWING is 4.
+    compareDocumentPosition: (node) => nodes.indexOf(node) > nodes.indexOf(linkedBody) ? 4 : 2,
+    querySelectorAll: (selector) => selector.startsWith(".js-comment-body") ? [linkedBody] : [],
+    parentElement: null
+  };
+  const doc = {
+    title: "",
+    getElementById: (id) => id === "issuecomment-123" ? anchor : null,
+    querySelector: () => null,
+    querySelectorAll: (selector) => selector.startsWith(".js-comment-body") ? nodes : []
+  };
+  const result = preview.readComment(doc, target, { allowFallback: true });
+  assert.match(result.text, /^Linked comment \(@ada\):/);
+  assert.match(result.text, /Follow-up reply \(@sam\):/);
+  assert.match(result.text, /Follow-up reply \(@maya\):/);
+  assert.match(result.text, /Follow-up reply \(@leo\):/);
+  assert.match(result.text, /Follow-up reply \(@zoe\):/);
+  assert.match(result.text, /Latest reply \(@finn\):/);
+  for (const [, text] of replies) assert.ok(result.text.includes(text), `includes ${text}`);
+  assert.doesNotMatch(result.text, /older comment from before/);
+  assert.equal(result.truncated, false);
+  assert.equal(result.author, "ada");
+
+  // The exact preview still returns only the linked comment.
+  const exact = preview.readComment(doc, target, {});
+  assert.equal(exact.text, linkedText);
+  assert.equal(exact.author, "ada");
+  assert.doesNotMatch(exact.text, /Follow-up reply|Latest reply/);
+});
+
+test("the anchored JSON summary fallback keeps the most recent replies when the thread exceeds the limit", () => {
+  const big = (marker) => `${marker} ${"detail. ".repeat(900)}`;
+  const payload = {
+    payload: {
+      comments: [
+        { databaseId: 122, author: { login: "sam" }, createdAt: "2026-09-25T16:00:00Z", body: "An older comment." },
+        { databaseId: 123, author: { login: "ada" }, createdAt: "2026-09-25T17:00:00Z", body: "@you could you review the keyboard fix?" },
+        { databaseId: 124, author: { login: "maya" }, createdAt: "2026-09-25T18:00:00Z", body: big("FIRST-FOLLOWUP") },
+        { databaseId: 125, author: { login: "leo" }, createdAt: "2026-09-25T19:00:00Z", body: big("SECOND-FOLLOWUP") },
+        { databaseId: 126, author: { login: "zoe" }, createdAt: "2026-09-25T20:00:00Z", body: big("LATEST-FOLLOWUP") }
+      ]
+    }
+  };
+  const doc = {
+    title: "",
+    getElementById: () => null,
+    querySelector: () => null,
+    querySelectorAll: (selector) => selector.startsWith("script") ? [{ textContent: JSON.stringify(payload) }] : []
+  };
+  const result = preview.readComment(doc, target, { allowFallback: true });
+  assert.equal(result.truncated, true);
+  assert.match(result.text, /^Linked comment \(@ada\):/);
+  assert.match(result.text, /Linked comment \(@ada\):\s*@you could you review the keyboard fix\?/);
+  assert.match(result.text, /Latest reply \(@zoe\):\s*LATEST-FOLLOWUP/);
+  assert.doesNotMatch(result.text, /FIRST-FOLLOWUP/, "the earliest follow-up is dropped first");
+  assert.ok(result.text.length <= 12000);
+});
+
+test("the unanchored thread fallback includes more than three comments when they fit", async () => {
+  const comments = ["one", "two", "three", "four", "five", "six"].map((word, index) => ({
+    databaseId: 130 + index,
+    author: { login: `user${index}` },
+    createdAt: `2026-09-2${index}T17:00:00Z`,
+    body: `The ${word} follow-up comment.`
+  }));
+  const payload = {
+    payload: {
+      issue: { title: "Long thread", number: 11, state: "OPEN", author: { login: "maya" }, createdAt: "2026-09-25T16:00:00Z", body: "Opening context." },
+      comments
+    }
+  };
+  const threadTarget = core.summaryTarget("/acme/console/issues/11");
+  const doc = {
+    title: "",
+    getElementById: () => null,
+    querySelector: () => null,
+    querySelectorAll: (selector) => selector.startsWith("script") ? [{ textContent: JSON.stringify(payload) }] : []
+  };
+  const result = preview.readComment(doc, threadTarget, { allowFallback: true });
+  assert.equal(result.truncated, false);
+  for (const [index, word] of ["one", "two", "three", "four", "five", "six"].entries()) {
+    assert.ok(result.text.includes(`The ${word} follow-up comment.`), `includes comment ${index + 1}`);
+  }
+  assert.match(result.text, /Latest comment \(@user5\):/);
+  assert.equal(result.author, "user5");
+});
+
+test("the unanchored thread fallback keeps the opening post and most recent comments past the limit", async () => {
+  const huge = (marker) => `${marker} ${"detail. ".repeat(900)}`;
+  const payload = {
+    payload: {
+      issue: { title: "Huge thread", number: 12, state: "OPEN", author: { login: "maya" }, createdAt: "2026-09-25T16:00:00Z", body: huge("OPENING-POST") },
+      comments: [
+        { databaseId: 140, author: { login: "sam" }, createdAt: "2026-09-25T17:00:00Z", body: huge("OLD-COMMENT") },
+        { databaseId: 141, author: { login: "leo" }, createdAt: "2026-09-25T18:00:00Z", body: huge("MIDDLE-COMMENT") },
+        { databaseId: 142, author: { login: "zoe" }, createdAt: "2026-09-25T19:00:00Z", body: huge("NEWEST-COMMENT") }
+      ]
+    }
+  };
+  const threadTarget = core.summaryTarget("/acme/console/issues/12");
+  const doc = {
+    title: "",
+    getElementById: () => null,
+    querySelector: () => null,
+    querySelectorAll: (selector) => selector.startsWith("script") ? [{ textContent: JSON.stringify(payload) }] : []
+  };
+  const result = preview.readComment(doc, threadTarget, { allowFallback: true });
+  assert.equal(result.truncated, true);
+  assert.match(result.text, /Issue\/PR description \(@maya\):\s*\nOPENING-POST/);
+  assert.match(result.text, /Latest comment \(@zoe\):\s*NEWEST-COMMENT/);
+  assert.doesNotMatch(result.text, /OLD-COMMENT/, "the oldest comment is dropped first");
+  assert.ok(result.text.length <= 12000);
+});

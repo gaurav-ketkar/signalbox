@@ -87,8 +87,8 @@ async function aiState(updates) {
   }, updates);
 }
 
-async function summarized(count = 4) {
-  await eventually(async () => (await page.locator(".gns-ai-summary[data-state='done']").count()) === count, "Local summaries did not finish");
+async function summarized(count = 4, timeout = 8000) {
+  await eventually(async () => (await page.locator(".gns-ai-summary[data-state='done']").count()) === count, "Local summaries did not finish", timeout);
 }
 
 async function openDetails(row) {
@@ -1354,7 +1354,9 @@ test("configures a local model and saves summaries without storing full source c
   assert.equal(await row.locator(".gns-reason").textContent(), "mention");
   await (await previewToggle(row)).click();
   await eventually(async () => (await row.locator(".gns-preview-text").textContent()).includes("keyboard fix"), "Original comment was not retained");
-  assert.equal(previewRequests().length, 4);
+  // The preview drawer now fetches the exact linked comment on its own, so it
+  // adds one request beyond the four summary source fetches.
+  assert.equal(previewRequests().length, 5);
   const saved = await worker.evaluate(async () => chrome.storage.local.get(null));
   assert.deepEqual(saved[summaries.STORAGE_KEY], { model: "gemma4:12b-it-qat", automatic: false });
   assert.equal(Object.keys(saved).filter((key) => key.startsWith(storeApi.CACHE_PREFIX)).length, 4);
@@ -2746,4 +2748,102 @@ test("clearing generated summaries from AI settings and the notifications menu r
   assert.match(JSON.stringify(chatCalls[2].body), /regenerated comment after menu clear/);
   assert.doesNotMatch(JSON.stringify(chatCalls[2].body), /refreshed comment after AI settings clear/);
   assert.deepEqual(pageErrors, []);
+});
+
+test("anchored summaries include follow-up replies posted after the linked comment", async () => {
+  await seed();
+  await enableSummaries();
+  // The default fixture page anchors on issuecomment-123 and also contains
+  // issuecomment-124, a reply posted after the linked comment.
+  await openFilter();
+  await complete();
+  const row = page.locator(".gns-result").nth(1);
+  await row.getByRole("button", { name: "Summarize", exact: true }).click();
+  await summarized(1);
+  const chats = (await aiState()).calls.filter((call) => call.url.endsWith("/api/chat"));
+  assert.equal(chats.length, 1);
+  const sent = JSON.stringify(chats[0].body.messages);
+  assert.match(sent, /Linked comment \(@ada\)/);
+  assert.match(sent, /could you review the keyboard fix/);
+  assert.match(sent, /Latest reply \(@maya\)/);
+  assert.match(sent, /A newer comment that did not trigger this notification/);
+  assert.deepEqual(pageErrors, []);
+});
+
+test("switching views while summaries are queued does not permanently skip unfinished rows", async () => {
+  await seed();
+  await enableSummaries(true);
+  await aiState({ delay: 400 });
+  await openFilter();
+  await complete();
+  await eventually(async () => (await page.locator(
+    ".gns-ai-summary[data-state='queued'], .gns-ai-summary[data-state='running']"
+  ).count()) >= 1, "Automatic summaries did not start");
+  // Rebuild the view mid-flight, the way switching away and back used to
+  // leave unfinished rows silently skipped for the rest of the tab session.
+  await page.getByRole("button", { name: "Refresh", exact: true }).click();
+  await complete();
+  await summarized(4);
+  assert.deepEqual(pageErrors, []);
+});
+
+test("clicking Summarize while rows still check the cache does not skip them", async () => {
+  // The saved-summary cache check runs in the content script's isolated world,
+  // so its storage reads can only be delayed through the DevTools protocol.
+  const cdp = await context.newCDPSession(page);
+  const contentContexts = [];
+  cdp.on("Runtime.executionContextCreated", (event) => {
+    const aux = event.context.auxData;
+    if (aux?.name?.includes(extensionId) || aux?.type === "isolated") contentContexts.push(event.context);
+  });
+  await cdp.send("Runtime.enable");
+  await seed();
+  await openFilter();
+  await complete();
+  await eventually(() => contentContexts.length > 0, "The content script context was not observed");
+  // Stagger saved-summary cache reads so later rows are still in the loading
+  // phase when the Summarize button becomes clickable. Enabling summaries only
+  // after the page loaded makes the rows re-check their cache right away.
+  const patch = `(${function () {
+    const original = chrome.storage.local.get.bind(chrome.storage.local);
+    let cacheReads = 0;
+    chrome.storage.local.get = async (...args) => {
+      const keys = args[0] === null || args[0] === undefined ? [] : Array.isArray(args[0]) ? args[0] : [args[0]];
+      if (keys.some((key) => typeof key === "string" && key.startsWith("summary-cache:v2:"))) {
+        const delay = 300 + cacheReads * 1500;
+        cacheReads += 1;
+        await new Promise((resolve) => setTimeout(resolve, delay));
+      }
+      return original(...args);
+    };
+    return true;
+  }})()`;
+  let patched = false;
+  for (const ctx of contentContexts) {
+    // Contexts from earlier navigations are destroyed; skip those safely.
+    let probe;
+    try {
+      probe = await cdp.send("Runtime.evaluate", {
+        contextId: ctx.id,
+        expression: "!!document.querySelector('[data-gns-panel]') && !!chrome?.storage?.local"
+      });
+    } catch {
+      continue;
+    }
+    if (!probe.result?.value) continue;
+    const applied = await cdp.send("Runtime.evaluate", { contextId: ctx.id, expression: patch });
+    patched = applied.result?.value === true;
+    if (patched) break;
+  }
+  assert.ok(patched, "Could not delay the content script storage reads");
+  await enableSummaries();
+  await eventually(async () => {
+    const visible = await page.getByRole("button", { name: "Summarize comments", exact: true }).isVisible();
+    const loading = (await page.locator(".gns-ai-summary[data-state='loading']").count()) > 0;
+    return visible && loading;
+  }, "Rows never reached a mixed loading state while the button was visible");
+  await page.getByRole("button", { name: "Summarize comments", exact: true }).click();
+  await summarized(4, 15000);
+  assert.deepEqual(pageErrors, []);
+  await cdp.detach();
 });
