@@ -7,6 +7,10 @@ This project adheres to [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ## [Unreleased]
 
+---
+
+## [1.12.0] - 2026-12-16
+
 ### Added
 - **AI agent guide for personal priority rules:** New `docs/PRIORITY_RULES_AGENT_GUIDE.md` walks an AI coding agent through setting up your personal Signalbox priority rules, with README and agent-instruction links so asks like "set up my priority rules" land on the guide.
 - **Today briefing cards in multiple columns:** The Today briefing now lays its summary groups out in responsive columns on wide screens, with bordered card styling and accent colors for needs-response and unclear asks.
@@ -141,7 +145,8 @@ This project adheres to [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 
 ![Signalbox v1.3.0 Native Filter View Summaries](docs/changelog/v1.3-native-summaries.png)
 
-[Unreleased]: https://github.com/gaurav-ketkar/signalbox/compare/v1.11.0...HEAD
+[Unreleased]: https://github.com/gaurav-ketkar/signalbox/compare/v1.12.0...HEAD
+[1.12.0]: https://github.com/gaurav-ketkar/signalbox/compare/v1.11.0...v1.12.0
 [1.11.0]: https://github.com/gaurav-ketkar/signalbox/compare/v1.10.0...v1.11.0
 [1.10.0]: https://github.com/gaurav-ketkar/signalbox/compare/v1.9.1...v1.10.0
 [1.9.1]: https://github.com/gaurav-ketkar/signalbox/compare/v1.9.0...v1.9.1

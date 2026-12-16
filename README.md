@@ -7,7 +7,7 @@
   </picture>
 </p>
 
-[![Version 1.11.0](https://img.shields.io/badge/version-1.11.0-0969da?style=flat-square)](CHANGELOG.md)
+[![Version 1.12.0](https://img.shields.io/badge/version-1.12.0-0969da?style=flat-square)](CHANGELOG.md)
 [![Chrome Manifest V3](https://img.shields.io/badge/Chrome-Manifest%20V3-1f883d?style=flat-square&logo=googlechrome&logoColor=white)](manifest.json)
 [![AI: Local & Cloud / Copilot](https://img.shields.io/badge/AI-Local%20%7C%20GitHub%20Copilot%20%7C%20Cloud-8250df?style=flat-square)](docs/HOW_IT_WORKS.md#4-ai-summarization-pipeline-local-cloud--two-slot-hybrid-routing)
 [![Tests: 213 Passing](https://img.shields.io/badge/tests-213%20passing-1a7f37?style=flat-square)](test/)
@@ -75,7 +75,7 @@ Example JSON (paste into **Priority rules → Advanced JSON** and click **Save p
 ## Documentation & Development
 
 - **[AI Agent Setup Guide for Priority Rules](docs/PRIORITY_RULES_AGENT_GUIDE.md)** — Schema, scoring math, and step-by-step playbook for AI agents to generate your local priority rules.
-- **[Changelog & Visual Release History](CHANGELOG.md)** — Version history (`v1.11.0` $\rightarrow$ `v1.3.0`) with feature breakdowns and screenshots.
+- **[Changelog & Visual Release History](CHANGELOG.md)** — Version history (`v1.12.0` $\rightarrow$ `v1.3.0`) with feature breakdowns and screenshots.
 - **[How Signalbox Works](docs/HOW_IT_WORKS.md)** — Deep dive into Priority scoring, Splash/MLX/Ollama/Cloud setup, multi-stage comment extraction, SHA-256 summary caching, local `Caught up` state, and privacy guarantees.
 - **[Contributing Guide](CONTRIBUTING.md)** — Design principles and privacy guardrails.
 
